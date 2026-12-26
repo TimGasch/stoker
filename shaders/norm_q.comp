@@ -1,0 +1,34 @@
+//! norm_q
+//! norm_q8 -DWG=256
+// h += y (if ADD), then RMS norm with weights, then fixed-point output for the following matmuls. One workgroup per token.
+#version 460
+#ifndef WG
+#define WG 128
+#endif
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = WG) in;
+layout(constant_id = 0) const uint ADD = 1;
+layout(constant_id = 1) const uint KEEP = 0;          // also write the normalised values as f32 (hidden state for the draft head)
+layout(binding = 0, std430) buffer H { float h[]; };
+layout(binding = 1, std430) readonly buffer Y { float y[]; };
+layout(binding = 2, std430) readonly buffer N { float w[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+layout(binding = 5, std430) writeonly buffer F { float f[]; };
+layout(push_constant) uniform P { uint n; float eps; uint stride, off; } p;   // output: blocks per token, first block
+// every invocation owns one block of 32: WG 128 for n <= 4096, 256 for n <= 8192
+shared float part[8];
+#include "fx.glsl"
+void main() {
+    const uint t = gl_WorkGroupID.x, b = gl_LocalInvocationIndex, o = t * p.n + b * 32;
+    const bool on = b * 32 < p.n; float v[32], s = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = on ? h[o + i] : 0.0; if (ADD != 0 && on) { v[i] += y[o + i]; h[o + i] = v[i]; } s += v[i] * v[i]; }
+    s = subgroupAdd(s); if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    s = 0.0; [[unroll]] for (uint i = 0; i < gl_NumSubgroups; i++) s += part[i];
+    s = inversesqrt(s / float(p.n) + p.eps);
+    [[unroll]] for (uint i = 0; i < 32; i++) v[i] = on ? v[i] * s * w[b * 32 + i] : 0.0;
+    if (on) { put_block(t * p.stride + p.off + b, v); if (KEEP != 0) [[unroll]] for (uint i = 0; i < 32; i++) f[o + i] = v[i]; }
+}

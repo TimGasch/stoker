@@ -1,0 +1,68 @@
+//! mm_k4_n1 -DNT=1
+//! mm_k4_n2 -DNT=2
+//! mm_k4_n3 -DNT=3
+//! mm_k4_n4 -DNT=4
+// Y = W * X for a K4T64 matrix and 16*NT activation columns with 16x16x16 f16 cooperative matrices, f32 accumulation.
+// Weights go from the 4-bit tile straight into the matrix registers: lane L holds row L%16 of an A matrix (measured with
+// "rxprobe coopmap", results/hw/coopmap.txt), so each lane expands exactly its own row; no shared memory, no intermediate f16 matrix.
+// The order of the 32 weights inside a block is permuted to what packed 16-bit arithmetic yields; to_f16.comp permutes X the same way.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(constant_id = 0) const uint SPLIT = 1;        // subgroups that share the K range of one tile
+layout(local_size_x_id = 1) in;                      // = subgroup size * SPLIT
+layout(binding = 0, std430) readonly buffer W { uvec4 w[]; };
+layout(binding = 1, std430) readonly buffer X { float16_t x[]; };     // [col][K], permuted
+layout(binding = 2, std430) writeonly buffer Y { float y[]; };        // [col][row]
+layout(push_constant) uniform P { uint rows, sb, cols; } p;            // rows and cols padded to 64 and 16*NT in the buffers
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float acc[SPLIT > 1 ? SPLIT * NT * 1024 : 1];
+#include "k4.glsl"
+void main() {
+    const uint part = SPLIT > 1 ? subgroupBroadcastFirst(gl_SubgroupID) : 0, tile = gl_WorkGroupID.x, col = gl_WorkGroupID.y * 16u * NT, K = p.sb * 256u;
+    const uint row = gl_SubgroupInvocationID & 15u;
+    MC c[4 * NT]; [[unroll]] for (int i = 0; i < 4 * NT; i++) c[i] = MC(0.0);
+    const uint b1 = (part + 1) * p.sb / SPLIT;
+    for (uint b = part * p.sb / SPLIT; b < b1; b++) {
+        const uint o = (tile * p.sb + b) * 576u + row;
+        uvec4 hd[4]; vec2 d[4];
+        [[unroll]] for (int g = 0; g < 4; g++) { hd[g] = w[o + uint(g) * 16u]; d[g] = unpackHalf2x16(hd[g].x) * vec2(1, -1); }
+        [[dont_unroll]] for (uint j = 0; j < 8; j++) {       // unrolling this loop makes the compiler hoist loads and spill from NT = 2 on
+            MB xb[2 * NT];
+            [[unroll]] for (uint n = 0; n < NT; n++) [[unroll]] for (uint h = 0; h < 2; h++)
+                coopMatLoad(xb[2 * n + h], x, (col + 16u * n) * K + b * 256u + j * 32u + 16u * h, K, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (int g = 0; g < 4; g++) {
+                const uvec4 q = w[o + uint(g) * 16u + 64u + j * 64u];
+                const f16vec2 sm = f16vec2(vec2(scmn(hd[g], j)) * d[g]), s = sm.xx, m = sm.yy;
+                [[unroll]] for (int h = 0; h < 2; h++) {
+                    MA a;
+                    [[unroll]] for (int e = 0; e < 8; e++) {          // 0x6400 = 1024.0 in f16: the 4-bit code lands in the last mantissa bits
+                        const f16vec2 v = fma(unpackFloat2x16(((q[2 * h + e / 4] >> (4 * (e & 3))) & 0x000f000fu) | 0x64006400u) - float16_t(1024.0), s, m);
+                        a[2 * e] = v.x; a[2 * e + 1] = v.y;
+                    }
+                    [[unroll]] for (int n = 0; n < NT; n++) c[4 * n + g] = coopMatMulAdd(a, xb[2 * n + h], c[4 * n + g]);
+                }
+            }
+        }
+    }
+    if (SPLIT == 1) {
+        [[unroll]] for (uint n = 0; n < NT; n++) [[unroll]] for (uint g = 0; g < 4; g++)
+            coopMatStore(c[4 * n + g], y, (col + 16u * n) * p.rows + tile * 64u + 16u * g, p.rows, gl_CooperativeMatrixLayoutColumnMajor);
+    } else {
+        [[unroll]] for (uint n = 0; n < NT; n++) [[unroll]] for (uint g = 0; g < 4; g++)
+            coopMatStore(c[4 * n + g], acc, (part * NT + n) * 1024u + 16u * g, 64u, gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+        [[unroll]] for (uint i = 0; i < NT * 1024u / gl_WorkGroupSize.x; i++) {
+            const uint e = i * gl_WorkGroupSize.x + gl_LocalInvocationIndex; float s = 0.0;
+            [[unroll]] for (uint q = 0; q < SPLIT; q++) s += acc[q * NT * 1024u + e];
+            y[(col + e / 64u) * p.rows + tile * 64u + e % 64u] = s;
+        }
+    }
+}

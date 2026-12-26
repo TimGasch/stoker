@@ -1,0 +1,22 @@
+// Inkling, attention over the depth: softmax(states . query / sqrt(n)) weighted sum of normalised states; states = up to 4 saved blocks and, with USEH,
+// the current stream. NQ queries give NQ results. x = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NQ = 1;
+layout(constant_id = 1) const uint NS = 1;                          // saved blocks
+layout(constant_id = 2) const uint USEH = 1;
+layout(binding = 0, std430) readonly buffer H { float h[]; };
+layout(binding = 1, std430) readonly buffer B { float nb[]; };
+layout(binding = 2, std430) readonly buffer Q { float q[]; };       // [NQ][2304]
+layout(binding = 3, std430) writeonly buffer M { float m[]; };      // [NQ][T][2304]
+layout(push_constant) uniform P { uint slots, T; } p;               // 4 bits per slot
+float st(uint s, uint o, float f) { return s < NS ? nb[((p.slots >> (4 * s)) & 15u) * p.T * 2304 + o] : h[o] * f; }
+void main() {
+    const uint l = gl_SubgroupInvocationID * 36, o = gl_WorkGroupID.x * 2304 + l, N = NS + USEH; float f = 0.0, a[4][5];
+    if (USEH != 0) { for (uint i = 0; i < 36; i++) f += h[o + i] * h[o + i]; f = inversesqrt(subgroupAdd(f) / 2304.0 + 1e-6); }
+    [[unroll]] for (uint s = 0; s < 5; s++) if (s < N) { vec4 r = vec4(0); for (uint i = 0; i < 36; i++) { const float v = st(s, o + i, f); [[unroll]] for (uint k = 0; k < 4; k++) if (k < NQ) r[k] += v * q[k * 2304 + l + i]; } r = subgroupAdd(r) / 48.0; [[unroll]] for (uint k = 0; k < 4; k++) a[k][s] = r[k]; }
+    [[unroll]] for (uint k = 0; k < 4; k++) if (k < NQ) { float x = -1e30, z = 0.0; [[unroll]] for (uint s = 0; s < 5; s++) if (s < N) x = max(x, a[k][s]); [[unroll]] for (uint s = 0; s < 5; s++) if (s < N) { a[k][s] = exp(a[k][s] - x); z += a[k][s]; } [[unroll]] for (uint s = 0; s < 5; s++) if (s < N) a[k][s] /= z; }
+    for (uint i = 0; i < 36; i++) { vec4 r = vec4(0); [[unroll]] for (uint s = 0; s < 5; s++) if (s < N) { const float v = st(s, o + i, f); [[unroll]] for (uint k = 0; k < 4; k++) if (k < NQ) r[k] += v * a[k][s]; } [[unroll]] for (uint k = 0; k < 4; k++) if (k < NQ) m[k * p.T * 2304 + o + i] = r[k]; }
+}

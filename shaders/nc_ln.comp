@@ -1,0 +1,25 @@
+// Layer norm (mean and variance, eps 1e-6) with weight and bias. OUT 0: -> matrix input, 1: -> half floats at row pos + token (index keys).
+// x = token; K = 3072 (matrix input) or 128 (keys).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint OUT = 0;
+layout(binding = 0, std430) readonly buffer A { float x[]; };       // [T][stride]
+layout(binding = 1, std430) readonly buffer W { float w[]; };
+layout(binding = 2, std430) readonly buffer B { float b[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+layout(binding = 5, std430) writeonly buffer K { float16_t pk[]; };
+layout(binding = 6, std430) readonly buffer U { uint pos; };
+layout(push_constant) uniform P { uint n, stride; float eps; } p;
+#include "fx.glsl"
+void main() {
+    const uint t = gl_WorkGroupID.x, l = gl_SubgroupInvocationID, m = p.n / 32; float s = 0.0, q = 0.0;
+    for (uint i = 0; i < m; i++) s += x[t * p.stride + l * m + i]; s = subgroupAdd(s) / float(p.n);
+    for (uint i = 0; i < m; i++) { const float d = x[t * p.stride + l * m + i] - s; q += d * d; } q = inversesqrt(subgroupAdd(q) / float(p.n) + p.eps);
+    if (OUT == 1) { for (uint i = 0; i < m; i++) { const uint c = l * m + i; pk[(pos + t) * p.n + c] = float16_t((x[t * p.stride + c] - s) * q * w[c] + b[c]); } return; }
+    for (uint k = 0; k < m / 32; k++) { float v[32]; const uint c = l * m + k * 32; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = (x[t * p.stride + c + i] - s) * q * w[c + i] + b[c + i]; put_block(t * m + l * (m / 32) + k, v); }
+}

@@ -1,0 +1,37 @@
+// NemoChonk hyper-connections: three streams of 3072 values per token. FLAGS: 1 = write (streams = mix * streams + w * update), 2 = the update has a second
+// part, 4 = read a second mixture. A read is the weighted sum of the streams, RMS norm times weights -> f32 and matrix input (second one behind the first).
+// x = token; 32 lanes x 96 values.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint FLAGS = 0;
+layout(binding = 0, std430) buffer R { float st[]; };               // [T][3][3072]
+layout(binding = 1, std430) readonly buffer Y { float y1[]; };      // [T][3072]
+layout(binding = 2, std430) readonly buffer Z { float y2[]; };
+layout(binding = 3, std430) readonly buffer C { float c[]; };       // mix[3][3] (row = result), w[3], read1[3], read2[3]
+layout(binding = 4, std430) readonly buffer N { float n1[]; };
+layout(binding = 5, std430) readonly buffer M { float n2[]; };
+layout(binding = 6, std430) writeonly buffer F { float f[]; };      // [1 or 2][T][3072]
+layout(binding = 7, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 8, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint T; float eps; } p;
+#include "fx.glsl"
+void main() {
+    const uint t = gl_WorkGroupID.x, l = gl_SubgroupInvocationID, o = t * 9216; float a[96], b[96], sa = 0.0, sb = 0.0;
+    [[unroll]] for (uint i = 0; i < 96; i++) {
+        const uint k = l * 96 + i; vec3 v = vec3(st[o + k], st[o + 3072 + k], st[o + 6144 + k]);
+        if ((FLAGS & 1) != 0) {
+            float u = y1[t * 3072 + k]; if ((FLAGS & 2) != 0) u += y2[t * 3072 + k];
+            v = vec3(dot(vec3(c[0], c[1], c[2]), v), dot(vec3(c[3], c[4], c[5]), v), dot(vec3(c[6], c[7], c[8]), v)) + vec3(c[9], c[10], c[11]) * u; st[o + k] = v.x; st[o + 3072 + k] = v.y; st[o + 6144 + k] = v.z;
+        }
+        a[i] = dot(vec3(c[12], c[13], c[14]), v); sa += a[i] * a[i]; if ((FLAGS & 4) != 0) { b[i] = dot(vec3(c[15], c[16], c[17]), v); sb += b[i] * b[i]; }
+    }
+    sa = inversesqrt(subgroupAdd(sa) / 3072.0 + p.eps); if ((FLAGS & 4) != 0) sb = inversesqrt(subgroupAdd(sb) / 3072.0 + p.eps);
+    [[unroll]] for (uint q = 0; q < 3; q++) {
+        float v[32]; const uint e = l * 96 + q * 32;
+        [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = a[q * 32 + i] * sa * n1[e + i]; f[t * 3072 + e + i] = v[i]; } put_block(t * 96 + l * 3 + q, v);
+        if ((FLAGS & 4) != 0) { [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = b[q * 32 + i] * sb * n2[e + i]; f[(p.T + t) * 3072 + e + i] = v[i]; } put_block((p.T + t) * 96 + l * 3 + q, v); }
+    }
+}

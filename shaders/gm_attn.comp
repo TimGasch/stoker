@@ -1,0 +1,45 @@
+//! gm_attn -DHD=256 -DG=2
+//! gm_attn5 -DHD=512 -DG=4
+// Gemma 4 attention: G query heads that share one key/value head, softmax(q.k) without a scale factor, the last win positions only (0: all) -> matrix input.
+// PARTS subgroups take a slice of the positions each. x = key/value head, y = token, z = group of G query heads.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+const uint PARTS = 8, GRP = 4, L2 = HD / 256;
+layout(local_size_x = 512) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][heads][HD]
+layout(binding = 1, std430) readonly buffer K { f16vec4 kc[]; };    // [kv head][cell][HD]
+layout(binding = 2, std430) readonly buffer V { f16vec4 vc[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+layout(binding = 5, std430) readonly buffer U { uint pos; };
+layout(push_constant) uniform P { uint heads, share, ring, win; } p;
+#include "fx.glsl"
+shared vec4 av[PARTS][64 * L2]; shared vec2 ms[PARTS]; shared float res[HD];
+void main() {
+    const uint kh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, h0 = kh * p.share + gl_WorkGroupID.z * G, l = gl_SubgroupInvocationID, part = gl_SubgroupID, end0 = pos + t + 1, first = p.win != 0 && end0 > p.win ? end0 - p.win : 0, n = end0 - first;
+    vec4 qq[G][L2], a[G][L2]; float m[G], z[G];
+    [[unroll]] for (uint h = 0; h < G; h++) { const uint o = (t * p.heads + h0 + h) * HD; m[h] = -1e30; z[h] = 0.0; [[unroll]] for (uint e = 0; e < L2; e++) { const uint c = o + (e * 64 + l) * 4; qq[h][e] = vec4(q[c], q[c + 1], q[c + 2], q[c + 3]); a[h][e] = vec4(0); } }
+    const uint end = (part + 1) * n / PARTS;
+    for (uint i = part * n / PARTS; i < end; i += GRP) {
+        vec4 k[GRP][L2], v[GRP][L2];
+        [[unroll]] for (uint u = 0; u < GRP; u++) { const uint c = (kh * p.ring + (first + min(i + u, end - 1)) % p.ring) * (64 * L2); [[unroll]] for (uint e = 0; e < L2; e++) { k[u][e] = vec4(kc[c + e * 64 + l]); v[u][e] = vec4(vc[c + e * 64 + l]); } }
+        [[unroll]] for (uint h = 0; h < G; h++) {
+            vec4 s = vec4(0); [[unroll]] for (uint u = 0; u < GRP; u++) { [[unroll]] for (uint e = 0; e < L2; e++) s[u] += dot(qq[h][e], k[u][e]); } s = subgroupAdd(s); [[unroll]] for (uint u = 1; u < GRP; u++) if (i + u >= end) s[u] = -1e30;
+            const float nm = max(m[h], max(max(s.x, s.y), max(s.z, s.w))), ro = exp(m[h] - nm); const vec4 r = exp(s - nm); m[h] = nm; z[h] = z[h] * ro + dot(r, vec4(1));
+            [[unroll]] for (uint e = 0; e < L2; e++) { a[h][e] *= ro; [[unroll]] for (uint u = 0; u < GRP; u++) a[h][e] += v[u][e] * r[u]; }
+        }
+    }
+    [[unroll]] for (uint h = 0; h < G; h++) {
+        [[unroll]] for (uint e = 0; e < L2; e++) av[part][e * 64 + l] = a[h][e]; if (l == 0) ms[part] = vec2(m[h], z[h]); barrier();
+        if (part == 0) {
+            float mm = -1e30, zz = 0.0; [[unroll]] for (uint i = 0; i < PARTS; i++) mm = max(mm, ms[i].x); vec4 r[L2]; [[unroll]] for (uint e = 0; e < L2; e++) r[e] = vec4(0);
+            [[unroll]] for (uint i = 0; i < PARTS; i++) { const float f = exp(ms[i].x - mm); zz += ms[i].y * f; [[unroll]] for (uint e = 0; e < L2; e++) r[e] += av[i][e * 64 + l] * f; }
+            [[unroll]] for (uint e = 0; e < L2; e++) [[unroll]] for (uint i = 0; i < 4; i++) res[(e * 64 + l) * 4 + i] = r[e][i] / zz;
+        }
+        barrier(); const uint b = gl_LocalInvocationIndex; if (b < HD / 32) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[b * 32 + i]; put_block((t * p.heads + h0 + h) * (HD / 32) + b, v); }
+        barrier();
+    }
+}

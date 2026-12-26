@@ -1,0 +1,34 @@
+//! attn_merge
+//! attn_mergeq -DKV4
+// Second stage of attn_p4: merges the partial softmax sums of one query head, applies the sigmoid gate -> matrix input.
+// x = query head, y = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#ifdef KV4
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer PB { vec4 pb[]; };      // [t][kv head][part][share][65]
+layout(binding = 1, std430) readonly buffer G { float g[]; };
+layout(binding = 2, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 3, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint heads, share, parts; } p;
+shared float res[256];
+#include "fx.glsl"
+#ifdef KV4
+#include "kvq.glsl"
+#endif
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationIndex, o = ((t * (p.heads / p.share) + hd / p.share) * p.parts * p.share + hd % p.share) * 65, st = p.share * 65;
+    float mm = -1e30, zz = 0.0; vec4 r = vec4(0);
+    for (uint i = 0; i < p.parts; i++) mm = max(mm, pb[o + i * st + 64].x);
+    for (uint i = 0; i < p.parts; i++) { const vec2 m = pb[o + i * st + 64].xy; const float e = exp(m.x - mm); zz += m.y * e; r += pb[o + i * st + l] * e; }
+#ifdef KV4
+    r = wht(r, gl_SubgroupInvocationID);                            // back from the rotated space of the 4-bit cache; needs 64-wide subgroups
+#endif
+    const uint go = (t * p.heads + hd) * 512 + 256 + l * 4; r = r / zz / (1.0 + exp(-vec4(g[go], g[go + 1], g[go + 2], g[go + 3])));
+    [[unroll]] for (uint i = 0; i < 4; i++) res[l * 4 + i] = r[i];
+    barrier();
+    if (l < 8) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[l * 32 + i]; put_block((t * p.heads + hd) * 8 + l, v); }
+}

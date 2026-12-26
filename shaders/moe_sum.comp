@@ -1,0 +1,20 @@
+//! moe_sum
+//! moe_sum_fn -DFN
+// y = sum over 8 experts of weight * down output, plus gated shared expert. One workgroup per token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "dims.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer D { float d[]; };       // [T*8][2048]
+layout(binding = 1, std430) readonly buffer W { float wt[]; };      // [T][9]
+layout(binding = 2, std430) readonly buffer H { float sh[]; };      // [T][2048]
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    [[unroll]] for (uint k = 0; k < DN / 256; k++) {
+        const uint i = k * 256 + gl_LocalInvocationIndex; float s = wt[t * (USED + 1) + USED] * sh[t * DN + i];
+        [[unroll]] for (uint e = 0; e < USED; e++) s += wt[t * (USED + 1) + e] * d[(t * USED + e) * DN + i];
+        y[t * DN + i] = s;
+    }
+}

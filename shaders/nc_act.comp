@@ -1,0 +1,11 @@
+// (16 tanh(relu(x) / 16))^2 -> matrix input. x, y = group of 64 blocks of 32 values.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Y { float y[]; };
+layout(binding = 1, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 2, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint blocks; } p;
+#include "fx.glsl"
+void main() { const uint b = gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex; if (b >= p.blocks) return; float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) { const float a = 16.0 * tanh(max(y[b * 32 + i], 0.0) * 0.0625); v[i] = a * a; } put_block(b, v); }

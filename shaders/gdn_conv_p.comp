@@ -1,0 +1,21 @@
+// Convolution stage of gdn_conv.comp for long batches: all tokens in parallel. Requires that no tokens are pending; always commits.
+// x = head slot, y = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { float x[]; };
+layout(binding = 1, std430) readonly buffer C { float st[]; };      // [3][ch], oldest first
+layout(binding = 2, std430) readonly buffer W { float w[]; };
+layout(binding = 3, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint ch, nk, T; float eps; uint commit, xs; } p;
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y; float r[2];
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        const uint c = hd * 128 + i * 64 + gl_SubgroupInvocationID; float a = 0.0;
+        [[unroll]] for (uint k = 0; k < 4; k++) a += w[c * 4 + k] * (t + k >= 3 ? x[(t + k - 3) * p.xs + c] : st[(t + k) * p.ch + c]);
+        r[i] = a / (1.0 + exp(-a));
+    }
+    const float s = hd < 2 * p.nk ? inversesqrt(subgroupAdd(r[0] * r[0] + r[1] * r[1]) + p.eps) : 1.0;
+    [[unroll]] for (uint i = 0; i < 2; i++) o[t * p.ch + hd * 128 + i * 64 + gl_SubgroupInvocationID] = r[i] * s;
+}

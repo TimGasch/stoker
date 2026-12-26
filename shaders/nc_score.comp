@@ -1,0 +1,45 @@
+//! nc_score
+//! nc_scorem -DMM
+// Index scores of every earlier token: sum over 4 heads of weight * max(0, query . key), as an integer key that sorts like the number (scores can be
+// negative). nc_score: x = 64 positions, y = token. nc_scorem (prefill, matrix cores): x = 128 positions, y = 4 tokens.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef MM
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 32) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+layout(binding = 0, std430) readonly buffer Q { float16_t q[]; };   // [T][4][128]
+layout(binding = 1, std430) readonly buffer K { float16_t pk[]; };  // [pos][128]
+layout(binding = 2, std430) writeonly buffer S { uint sc[]; };      // [token in chunk][cap]
+layout(binding = 3, std430) readonly buffer U { uint pos; };
+layout(binding = 4, std430) readonly buffer H { float hw[]; };      // [T][4] head weights
+layout(push_constant) uniform P { uint cap, t0; } p;
+uint key(float v) { const uint u = floatBitsToUint(v); return (u >> 31) != 0 ? ~u : u | 0x80000000u; }
+#ifdef MM
+shared float c[256];
+void main() {
+    const uint tg = gl_WorkGroupID.y * 4; coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[8];
+    [[unroll]] for (uint k = 0; k < 8; k++) coopMatLoad(b[k], q, (p.t0 + tg) * 512u + k * 16u, 128u, gl_CooperativeMatrixLayoutColumnMajor);
+    for (uint g = 0; g < 8; g++) {
+        const uint b0 = gl_WorkGroupID.x * 128 + g * 16; coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> r = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint k = 0; k < 8; k++) { coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a; coopMatLoad(a, pk, b0 * 128u + k * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor); r = coopMatMulAdd(a, b[k], r); }
+        barrier(); coopMatStore(r, c, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor); barrier();
+        [[unroll]] for (uint i = 0; i < 2; i++) {
+            const uint e = i * 32 + gl_LocalInvocationIndex, bl = b0 + e / 4, t = tg + (e & 3); if (bl > pos + p.t0 + t) continue;
+            const uint o = (e / 4) * 16 + (e & 3) * 4, h = (p.t0 + t) * 4; sc[t * p.cap + bl] = key(dot(max(vec4(c[o], c[o + 1], c[o + 2], c[o + 3]), vec4(0)), vec4(hw[h], hw[h + 1], hw[h + 2], hw[h + 3])));
+        }
+    }
+}
+#else
+void main() {
+    const uint t = gl_WorkGroupID.y, n = pos + p.t0 + t + 1, l = gl_SubgroupInvocationID, o = (p.t0 + t) * 512, h = (p.t0 + t) * 4; vec4 h0, h1; const vec4 w = vec4(hw[h], hw[h + 1], hw[h + 2], hw[h + 3]);
+    [[unroll]] for (int i = 0; i < 4; i++) { h0[i] = float(q[o + uint(i) * 128 + l]); h1[i] = float(q[o + uint(i) * 128 + 64 + l]); }
+    float r = 0.0; for (uint j = 0; j < 64; j++) { const uint b = gl_WorkGroupID.x * 64 + j; if (b >= n) break; const float v = dot(max(subgroupAdd(h0 * float(pk[b * 128 + l]) + h1 * float(pk[b * 128 + 64 + l])), vec4(0)), w); if (j == l) r = v; }
+    const uint b = gl_WorkGroupID.x * 64 + l; if (b < n) sc[t * p.cap + b] = key(r);
+}
+#endif

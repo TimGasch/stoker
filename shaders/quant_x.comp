@@ -1,0 +1,25 @@
+// f32 activations -> 16-bit block fixed point (blocks of 32), split into signed high and low bytes, plus block scale and exact block sum.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HI8 = 0;          // 1: 8-bit activations, low bytes unused
+layout(binding = 0, std430) readonly buffer I { float x[]; };
+layout(binding = 1, std430) writeonly buffer X { uint xb[]; };   // [block][hi 8 dwords, lo 8 dwords]
+layout(binding = 2, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint blocks; } p;  // blocks over all columns, columns stored without gaps
+void main() {
+    const uint b = gl_GlobalInvocationID.x; if (b >= p.blocks) return;
+    float v[32], m = 0.0, s = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = x[b * 32 + i]; m = max(m, abs(v[i])); s += v[i]; }
+    const float range = HI8 != 0 ? 127.0 : 32512.0;   // 127*256, keeps the high byte inside [-127, 127] after rounding
+    const float inv = m > 0.0 ? range / m : 0.0;
+    [[unroll]] for (uint k = 0; k < 8; k++) {
+        const ivec4 q = ivec4(roundEven(vec4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]) * inv));
+        const ivec4 h = HI8 != 0 ? q : (q + 128) >> 8, l = q - h * 256;
+        const uvec4 a = uvec4(h) & 0xffu, c = uvec4(l) & 0xffu;
+        const uint o = b * 16 + k;
+        xb[o] = a.x | a.y << 8 | a.z << 16 | a.w << 24;
+        xb[o + 8] = c.x | c.y << 8 | c.z << 16 | c.w << 24;
+    }
+    xs[b] = vec2(m / range, s);
+}

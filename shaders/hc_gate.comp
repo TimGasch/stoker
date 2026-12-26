@@ -1,0 +1,16 @@
+// Mean over the 4 streams of xn * sigmoid(gate) -> f32 and matrix input. One workgroup per token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer N { float xn[]; };      // [T][4][2048]
+layout(binding = 1, std430) readonly buffer G { float g[]; };       // [T][4][2048]
+layout(binding = 2, std430) writeonly buffer F { float f[]; };      // [T][2048]
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+#include "fx.glsl"
+void main() {
+    const uint t = gl_WorkGroupID.x, b = gl_LocalInvocationIndex; float v[32];
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = 0.0; [[unroll]] for (uint s = 0; s < 4; s++) { const uint o = (t * 4 + s) * 2048 + b * 32 + i; v[i] += xn[o] / (1.0 + exp(-g[o])); } v[i] *= 0.25; f[t * 2048 + b * 32 + i] = v[i]; }
+    put_block(t * 64 + b, v);
+}

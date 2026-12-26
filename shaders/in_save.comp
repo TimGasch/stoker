@@ -1,0 +1,11 @@
+// Inkling: normalised copy of the residual stream, nb[slot] = rms(h). x = token.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer H { float h[]; };       // [T][2304]
+layout(binding = 1, std430) writeonly buffer B { float nb[]; };     // [slot][T][2304]
+layout(push_constant) uniform P { uint slot, T; } p;
+void main() {
+    const uint t = gl_WorkGroupID.x, o = t * 2304 + gl_SubgroupInvocationID * 36, z = p.slot * p.T * 2304 + o; float s = 0.0; for (uint i = 0; i < 36; i++) s += h[o + i] * h[o + i];
+    s = inversesqrt(subgroupAdd(s) / 2304.0 + 1e-6); for (uint i = 0; i < 36; i++) nb[z + i] = h[o + i] * s;
+}

@@ -1,0 +1,18 @@
+// RMS norm times weights -> matrix input and f32. x = token, every lane owns one block of 32 of the 2304 values.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer H { float h[]; };
+layout(binding = 1, std430) readonly buffer W { float w[]; };
+layout(binding = 2, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 3, std430) writeonly buffer S { vec2 xs[]; };
+layout(binding = 4, std430) writeonly buffer F { float f[]; };
+#include "fx.glsl"
+shared float part[4];
+void main() {
+    const uint t = gl_WorkGroupID.x, b = gl_LocalInvocationIndex, o = t * 2304 + b * 32; const bool on = b < 72; float v[32], s = 0.0; [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = on ? h[o + i] : 0.0; s += v[i] * v[i]; }
+    s = subgroupAdd(s); if (subgroupElect()) part[gl_SubgroupID] = s; barrier(); s = 0.0; [[unroll]] for (uint i = 0; i < 4; i++) if (i < gl_NumSubgroups) s += part[i]; s = inversesqrt(s / 2304.0 + 1e-6);
+    if (!on) return; [[unroll]] for (uint i = 0; i < 32; i++) { v[i] *= s * w[b * 32 + i]; f[o + i] = v[i]; } put_block(t * 72 + b, v);
+}

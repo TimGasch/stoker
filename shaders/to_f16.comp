@@ -1,0 +1,13 @@
+// f32 activations -> f16, permuted inside each group of 8 as mm_k4.comp expects: 0 2 4 6 1 3 5 7.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer I { float x[]; };
+layout(binding = 1, std430) writeonly buffer O { uvec4 o[]; };
+layout(push_constant) uniform P { uint groups; } p;   // groups of 8
+void main() {
+    const uint g = gl_GlobalInvocationID.x; if (g >= p.groups) return;
+    float v[8]; [[unroll]] for (uint i = 0; i < 8; i++) v[i] = x[g * 8 + i];
+    o[g] = uvec4(packHalf2x16(vec2(v[0], v[2])), packHalf2x16(vec2(v[4], v[6])), packHalf2x16(vec2(v[1], v[3])), packHalf2x16(vec2(v[5], v[7])));
+}

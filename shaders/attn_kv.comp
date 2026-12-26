@@ -1,0 +1,61 @@
+//! attn_kv
+//! attn_kvp -DPLAIN
+// Attention, part 1: RMS norm of q or k per head of 256, rotary embedding on the first ROT dims, k and v appended to the f16 cache.
+// x = head, y = token. MODE 0: q -> f32 out. MODE 1: k and v -> cache.
+// PLAIN (NemoChonk): neither norm nor rotation, queries without a gate behind them.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint KVQ = 0;          // 1: 4-bit cache, see kvq.glsl
+#include "kvq.glsl"
+layout(binding = 0, std430) readonly buffer I { float a[]; };       // q: [T][16][512] (q | gate), k: [T][4][256]
+layout(binding = 1, std430) readonly buffer N { float w[]; };
+layout(binding = 2, std430) readonly buffer V { float v[]; };       // MODE 1 only
+layout(binding = 3, std430) writeonly buffer O { float q[]; };      // MODE 0: [T][16][256]
+layout(binding = 4, std430) writeonly buffer KC { float16_t kc[]; };// [head][pos][256]
+layout(binding = 5, std430) writeonly buffer VC { float16_t vc[]; };
+layout(binding = 4, std430) writeonly buffer KQ { uint kq[]; };     // [head][pos][34]
+layout(binding = 5, std430) writeonly buffer VQ { uint vq[]; };
+layout(binding = 6, std430) readonly buffer U { uint pos0, keep0, rot0, unused[13], fr[32]; };
+layout(push_constant) uniform P { uint heads, rot, ctx; float eps, base; int off; } p;
+// Quantises x (component i = values 64i..64i+63) and returns the 4 code dwords of this group of 8 lanes; sc = scales fitted to the codes.
+uvec4 quant(vec4 x, uint l, out vec4 sc) {
+    const vec4 rms = sqrt(subgroupAdd(x * x) / 64.0), r = x / max(rms, vec4(1e-20)); uvec4 c; vec4 y;
+    [[unroll]] for (uint i = 0; i < 4; i++) { const float a = abs(r[i]); uint k = 0; [[unroll]] for (uint j = 0; j < 7; j++) k += a > 0.5 * (LV[j] + LV[j + 1]) ? 1u : 0u; y[i] = r[i] < 0.0 ? -LV[k] : LV[k]; c[i] = r[i] < 0.0 ? 7u - k : 8u + k; }
+    sc = subgroupAdd(x * y) / max(subgroupAdd(y * y), vec4(1e-20)); return subgroupClusteredOr(c << (4u * (l & 7u)), 8);
+}
+#ifdef PLAIN
+#define QW 256
+#else
+#define QW 512
+#endif
+void main() {
+    const uint pos = pos0 + p.off, hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, o = (t * p.heads + hd) * (MODE == 0 ? QW : 256);
+    vec4 x = vec4(a[o + l], a[o + 64 + l], a[o + 128 + l], a[o + 192 + l]);
+#ifndef PLAIN
+    x *= inversesqrt(subgroupAdd(dot(x, x)) / 256.0 + p.eps) * vec4(w[l], w[64 + l], w[128 + l], w[192 + l]);
+    if (l < p.rot) {                                                // pairs (i, i + rot/2), rot <= 64: all in x.x
+        const uint h = p.rot / 2, i = l % h; const float th = float(int((rot0 + pos + t) * fr[i])) * 1.4629180792671596e-9, c = cos(th)   /* see rope.glsl */, s = sin(th);
+        const float other = subgroupShuffle(x.x, l < h ? l + h : l - h);
+        x.x = l < h ? x.x * c - other * s : x.x * c + other * s;
+    }
+#endif
+    if (KVQ != 0) x = wht(x, l);
+    if (MODE == 1 && KVQ != 0) {
+        const uint d = (hd * p.ctx + pos + t) * KVW; vec4 sc; uvec4 c = quant(x, l, sc); if ((l & 7u) == 0) [[unroll]] for (uint i = 0; i < 4; i++) kq[d + i * 8 + l / 8] = c[i];
+        if (l == 0) { kq[d + 32] = packHalf2x16(sc.xy); kq[d + 33] = packHalf2x16(sc.zw); }
+        c = quant(wht(vec4(v[o + l], v[o + 64 + l], v[o + 128 + l], v[o + 192 + l]), l), l, sc); if ((l & 7u) == 0) [[unroll]] for (uint i = 0; i < 4; i++) vq[d + i * 8 + l / 8] = c[i];
+        if (l == 0) { vq[d + 32] = packHalf2x16(sc.xy); vq[d + 33] = packHalf2x16(sc.zw); }
+        return;
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        if (MODE == 0) q[(t * p.heads + hd) * 256 + i * 64 + l] = x[i];
+        else { const uint d = (hd * p.ctx + pos + t) * 256 + i * 64 + l; kc[d] = float16_t(x[i]); vc[d] = float16_t(v[o + i * 64 + l]); }
+    }
+}

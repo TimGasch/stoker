@@ -1,0 +1,113 @@
+//! mv_k4_c1 -DC=1 -DU=8
+//! mv_k4_c2 -DC=2 -DU=4
+//! mv_k4_c3 -DC=3 -DU=2
+//! mv_k4_c4 -DC=4 -DU=2
+//! mv_k4_c6 -DC=6 -DU=1
+//! mv_k4_c8 -DC=8 -DU=1
+//! mv_k5_c1 -DC=1 -DU=8 -DQ5
+//! mv_k5_c2 -DC=2 -DU=4 -DQ5
+//! mv_k5_c3 -DC=3 -DU=2 -DQ5
+//! mv_k5_c4 -DC=4 -DU=2 -DQ5
+//! mv_k5_c6 -DC=6 -DU=1 -DQ5
+//! mv_k5_c8 -DC=8 -DU=1 -DQ5
+//! me_k4 -DC=1 -DU=8 -DMOE
+//! me_k5 -DC=1 -DU=8 -DQ5 -DMOE
+//! mv_k40_c1 -DC=1 -DU=8 -DQ40
+//! mv_k40_c2 -DC=2 -DU=4 -DQ40
+//! mv_k40_c3 -DC=3 -DU=2 -DQ40
+//! mv_k40_c4 -DC=4 -DU=2 -DQ40
+//! mv_k40_c6 -DC=6 -DU=1 -DQ40
+//! mv_k40_c8 -DC=8 -DU=1 -DQ40
+// Y = W * X for a K4T64, K5T64 or K40T64 matrix and C activation columns. Weights are read and decoded once for all columns.
+// One invocation owns one row, one subgroup owns a tile and a range of super-blocks, so all activation reads are subgroup-uniform
+// and become scalar loads. U blocks of 32 are unrolled at a time: 32*C*U activation dwords must fit into the ~100 scalar registers,
+// else the compiler spills them (docs/JOURNAL.md E-006).
+// Activations are 16-bit block fixed point (x = scale * (256*hi + lo)), evaluated with two 4x8 dot products; HI8=1 uses only 8 bits.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#include "k4.glsl"
+#ifdef Q5
+const uint LINES = 11u * 64u;
+#else
+const uint LINES = 9u * 64u;
+#endif
+layout(constant_id = 0) const uint SPLIT = 8;        // subgroups per tile
+layout(constant_id = 1) const uint HI8 = 0;
+layout(local_size_x_id = 2) in;                      // = 64 * SPLIT
+#ifdef MOE
+// Experts: x = tile, y = instance (token * 8 + rank). The table holds the GPU address of every expert, in VRAM or in system RAM.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WR { uvec4 w[]; };
+layout(binding = 0, std430) readonly buffer AT { uvec2 table[]; };  // [layer][256]
+layout(binding = 4, std430) readonly buffer ID { uint id[]; };      // [T][8]
+#define WGT W.w
+#else
+layout(binding = 0, std430) readonly buffer WB { uvec4 w[]; };
+#define WGT w
+#endif
+struct XB { uvec4 hi[2]; uvec4 lo[2]; };
+layout(binding = 1, std430) readonly buffer X { XB xb[]; };       // [col][block of 32]
+layout(binding = 2, std430) readonly buffer S { vec2 xs[]; };     // [col][block of 32] scale, sum
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };    // [col][row]
+layout(push_constant) uniform P { uint rows, sb, xstride, ystride;
+#ifdef MOE
+    uint first, off, per;    // first table entry of the layer, byte offset of the matrix in the expert, instances per activation column
+#endif
+} p;   // sb = super-blocks per row, strides per column (blocks, rows)
+shared float acc[C][64 * SPLIT];
+int dot8(uvec4 l, uvec4 u, uvec4 x0, uvec4 x1) {
+    int a = 0;
+    [[unroll]] for (int k = 0; k < 2; k++) { a = dotPacked4x8AccSatEXT(int(l[k]), int(x0[2 * k]), a); a = dotPacked4x8AccSatEXT(int(u[k]), int(x0[2 * k + 1]), a); }
+    [[unroll]] for (int k = 0; k < 2; k++) { a = dotPacked4x8AccSatEXT(int(l[k + 2]), int(x1[2 * k]), a); a = dotPacked4x8AccSatEXT(int(u[k + 2]), int(x1[2 * k + 1]), a); }
+    return a;
+}
+uvec2 advance(uvec2 a, uint o) { uint c; const uint l = uaddCarry(a.x, o, c); return uvec2(l, a.y + c); }
+void main() {
+    const uint row = gl_SubgroupInvocationID, part = gl_SubgroupID, tile = gl_WorkGroupID.x;
+#ifdef MOE
+    const uint ycol = gl_WorkGroupID.y, xcol = ycol / p.per; WR W = WR(advance(table[p.first + id[ycol]], p.off));
+#else
+    const uint xcol = 0, ycol = 0;
+#endif
+    const uint b0 = part * p.sb / SPLIT, b1 = (part + 1) * p.sb / SPLIT;
+    float sum[C]; [[unroll]] for (int c = 0; c < C; c++) sum[c] = 0.0;
+    for (uint b = b0; b < b1; b++) {
+        const uint o = (tile * p.sb + b) * LINES + row;
+        const uvec4 h = WGT[o];
+#ifndef Q40
+        const vec2 d = unpackHalf2x16(h.x);
+#endif
+        [[dont_unroll]] for (uint g = 0; g < 8; g += U) {
+            [[unroll]] for (uint i = 0; i < U; i++) {
+                const uint j = g + i;
+#ifdef Q40
+                const vec2 sm = unpackHalf2x16(h[j >> 1] >> (16u * (j & 1u))).x * vec2(1.0, 8.0);
+#else
+                const vec2 sm = vec2(scmn(h, j)) * d;
+#endif
+                const uvec4 q = WGT[o + 64u + j * 64u];
+                uvec4 l = q & 0x0f0f0f0fu, u = (q >> 4) & 0x0f0f0f0fu;
+#ifdef Q5
+                const uint H = WGT[o + 576u + (j >> 2) * 64u][j & 3u];
+                l |= uvec4(H << 4, H << 2, H, H >> 2) & 0x10101010u; u |= uvec4(H << 3, H << 1, H >> 1, H >> 3) & 0x10101010u;
+#endif
+                [[unroll]] for (int c = 0; c < C; c++) {
+                    const uint xi = (xcol + uint(c)) * p.xstride + b * 8u + j;
+                    int a = dot8(l, u, xb[xi].hi[0], xb[xi].hi[1]);
+                    if (HI8 == 0) a = a * 256 + dot8(l, u, xb[xi].lo[0], xb[xi].lo[1]);
+                    sum[c] = fma(sm.x * xs[xi].x, float(a), fma(-sm.y, xs[xi].y, sum[c]));
+                }
+            }
+        }
+    }
+    [[unroll]] for (int c = 0; c < C; c++) acc[c][part * 64 + row] = sum[c];
+    barrier();
+    if (part == 0 && tile * 64 + row < p.rows) {
+        [[unroll]] for (int c = 0; c < C; c++) { float t = 0.0; [[unroll]] for (uint i = 0; i < SPLIT; i++) t += acc[c][i * 64 + row]; y[(ycol + uint(c)) * p.ystride + tile * 64 + row] = t; }
+    }
+}

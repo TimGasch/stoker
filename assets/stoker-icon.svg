@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Stoker">
+  <rect width="512" height="512" rx="112" fill="#17120F"/>
+  <defs>
+    <clipPath id="ia"><path d="M0 0H512V232L0 268Z"/></clipPath>
+    <clipPath id="ib"><path d="M0 288L512 252V332L0 368Z"/></clipPath>
+    <clipPath id="ic"><path d="M0 388L512 352V512H0Z"/></clipPath>
+  </defs>
+  <path clip-path="url(#ia)" fill="#FFC24B" d="M268 60C274 146 380 196 380 316C380 398 324 452 256 452C188 452 132 398 132 318C132 262 164 224 192 184C200 220 214 240 236 248C230 180 234 112 268 60Z"/>
+  <path clip-path="url(#ib)" fill="#FF7A1F" d="M268 60C274 146 380 196 380 316C380 398 324 452 256 452C188 452 132 398 132 318C132 262 164 224 192 184C200 220 214 240 236 248C230 180 234 112 268 60Z"/>
+  <path clip-path="url(#ic)" fill="#C9361B" d="M268 60C274 146 380 196 380 316C380 398 324 452 256 452C188 452 132 398 132 318C132 262 164 224 192 184C200 220 214 240 236 248C230 180 234 112 268 60Z"/>
+</svg>

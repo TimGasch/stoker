@@ -1,0 +1,168 @@
+//! me_cb12 -DCB=12 -DMOE
+//! mv_cb12_c1 -DCB=12 -DC=1
+//! mv_cb12_c2 -DCB=12 -DC=2
+//! mv_cb12_c3 -DCB=12 -DC=3
+//! mv_cb12_c4 -DCB=12 -DC=4
+//! mv_cb12_c6 -DCB=12 -DC=6
+//! mv_cb12_c8 -DCB=12 -DC=8
+//! me_cb13 -DCB=13 -DMOE
+//! mv_cb13_c1 -DCB=13 -DC=1
+//! mv_cb13_c2 -DCB=13 -DC=2
+//! mv_cb13_c3 -DCB=13 -DC=3
+//! mv_cb13_c4 -DCB=13 -DC=4
+//! mv_cb13_c6 -DCB=13 -DC=6
+//! mv_cb13_c8 -DCB=13 -DC=8
+//! me_cb11 -DCB=11 -DMOE
+//! mv_cb11_c1 -DCB=11 -DC=1
+//! mv_cb11_c2 -DCB=11 -DC=2
+//! mv_cb11_c3 -DCB=11 -DC=3
+//! mv_cb11_c4 -DCB=11 -DC=4
+//! me_cb9 -DCB=9 -DMOE
+//! mv_cb9_c1 -DCB=9 -DC=1
+//! mv_cb9_c2 -DCB=9 -DC=2
+//! mv_cb9_c3 -DCB=9 -DC=3
+//! mv_cb9_c4 -DCB=9 -DC=4
+//! me_cb10 -DCB=10 -DMOE
+//! me_cb0 -DCB=0 -DMOE
+//! mv_cb0_c1 -DCB=0 -DC=1
+//! mv_cb0_c2 -DCB=0 -DC=2
+//! mv_cb0_c3 -DCB=0 -DC=3
+//! mv_cb0_c4 -DCB=0 -DC=4
+//! mv_cb0_c6 -DCB=0 -DC=6
+//! mv_cb0_c8 -DCB=0 -DC=8
+//! me_cb1 -DCB=1 -DMOE
+//! mv_cb1_c1 -DCB=1 -DC=1
+//! mv_cb1_c2 -DCB=1 -DC=2
+//! mv_cb1_c3 -DCB=1 -DC=3
+//! mv_cb1_c4 -DCB=1 -DC=4
+//! mv_cb1_c6 -DCB=1 -DC=6
+//! mv_cb1_c8 -DCB=1 -DC=8
+//! me_cb2 -DCB=2 -DMOE
+//! mv_cb2_c1 -DCB=2 -DC=1
+//! mv_cb2_c2 -DCB=2 -DC=2
+//! mv_cb2_c3 -DCB=2 -DC=3
+//! mv_cb2_c4 -DCB=2 -DC=4
+//! mv_cb2_c6 -DCB=2 -DC=6
+//! mv_cb2_c8 -DCB=2 -DC=8
+//! me_cb3 -DCB=3 -DMOE
+//! mv_cb3_c1 -DCB=3 -DC=1
+//! mv_cb3_c2 -DCB=3 -DC=2
+//! mv_cb3_c3 -DCB=3 -DC=3
+//! mv_cb3_c4 -DCB=3 -DC=4
+//! mv_cb3_c6 -DCB=3 -DC=6
+//! mv_cb3_c8 -DCB=3 -DC=8
+//! me_cb4 -DCB=4 -DMOE
+//! mv_cb4_c1 -DCB=4 -DC=1
+//! mv_cb4_c2 -DCB=4 -DC=2
+//! mv_cb4_c3 -DCB=4 -DC=3
+//! mv_cb4_c4 -DCB=4 -DC=4
+//! mv_cb4_c6 -DCB=4 -DC=6
+//! mv_cb4_c8 -DCB=4 -DC=8
+//! me_cb5 -DCB=5 -DMOE
+//! mv_cb5_c1 -DCB=5 -DC=1
+//! mv_cb5_c2 -DCB=5 -DC=2
+//! mv_cb5_c3 -DCB=5 -DC=3
+//! mv_cb5_c4 -DCB=5 -DC=4
+//! mv_cb5_c6 -DCB=5 -DC=6
+//! mv_cb5_c8 -DCB=5 -DC=8
+//! me_cb6 -DCB=6 -DMOE
+//! mv_cb6_c1 -DCB=6 -DC=1
+//! mv_cb6_c2 -DCB=6 -DC=2
+//! mv_cb6_c3 -DCB=6 -DC=3
+//! mv_cb6_c4 -DCB=6 -DC=4
+//! mv_cb6_c6 -DCB=6 -DC=6
+//! mv_cb6_c8 -DCB=6 -DC=8
+//! me_cb7 -DCB=7 -DMOE
+//! mv_cb7_c1 -DCB=7 -DC=1
+//! mv_cb7_c2 -DCB=7 -DC=2
+//! mv_cb7_c3 -DCB=7 -DC=3
+//! mv_cb7_c4 -DCB=7 -DC=4
+//! mv_cb7_c6 -DCB=7 -DC=6
+//! mv_cb7_c8 -DCB=7 -DC=8
+//! me_cb8 -DCB=8 -DMOE
+//! mv_cb8_c1 -DCB=8 -DC=1
+//! mv_cb8_c2 -DCB=8 -DC=2
+//! mv_cb8_c3 -DCB=8 -DC=3
+//! mv_cb8_c4 -DCB=8 -DC=4
+//! mv_cb8_c6 -DCB=8 -DC=6
+//! mv_cb8_c8 -DCB=8 -DC=8
+// At most 4 columns for IQ4_NL (cb9) and the like built NVFP4 (cb11): driver 26.12.1 generates wrong code for 8 (cb9) and 6 (cb11), whatever the source looks like (JOURNAL E-071, E-076); two passes instead.
+// Y = W * X for the code book formats (shaders/cb.glsl) and C activation columns; experts (me_*) take one.
+// Activations are 16-bit block fixed point (x = scale * (256*hi + lo)), evaluated with two 4x8 dot products; HI8=1 uses only 8 bits.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#ifdef MOE
+#define C 1
+#define CBB 5
+#else
+#define CBB 4
+#endif
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(constant_id = 0) const uint SPLIT = 8;        // subgroups per tile
+layout(constant_id = 1) const uint HI8 = 0;
+layout(local_size_x_id = 2) in;                      // = 64 * SPLIT
+#ifdef MOE
+// Experts: x = tile, y = instance (token * 8 + rank). The table holds the GPU address of every expert, in VRAM or in system RAM.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WR { uvec4 w[]; };
+layout(binding = 0, std430) readonly buffer AT { uvec2 table[]; };  // [layer][256]
+layout(binding = 4, std430) readonly buffer ID { uint id[]; };      // [T][8]
+#define WGT W.w
+#else
+layout(binding = 0, std430) readonly buffer WB { uvec4 w[]; };
+#define WGT w
+#endif
+#if CB != 6 && CB != 7 && CB != 10 && CB < 12
+#define CB_LUT                                       // table in local memory: 1.2 to 1.7 times as fast as from the buffer for rows of 3072 and more (JOURNAL E-079)
+#endif
+#include "cb.glsl"
+struct XB { uvec4 hi[2]; uvec4 lo[2]; };
+layout(binding = 1, std430) readonly buffer X { XB xb[]; };       // [col][block of 32]
+layout(binding = 2, std430) readonly buffer S { vec2 xs[]; };     // [col][block of 32] scale, sum
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };    // [col][row]
+layout(push_constant) uniform P { uint rows, sb, xstride, ystride;
+#ifdef MOE
+    uint first, off, per;    // first table entry of the layer, byte offset of the matrix in the expert, instances per activation column
+#endif
+} p;   // sb = super-blocks per row, strides per column (blocks, rows)
+shared float acc[C][64 * SPLIT];
+int dot4(uvec4 q, uvec4 x) { int a = 0; [[unroll]] for (int i = 0; i < 4; i++) a = dotPacked4x8AccSatEXT(int(q[i]), int(x[i]), a); return a; }
+uvec2 advance(uvec2 a, uint o) { uint c; const uint l = uaddCarry(a.x, o, c); return uvec2(l, a.y + c); }
+void main() {
+    const uint row = gl_SubgroupInvocationID, part = gl_SubgroupID, tile = gl_WorkGroupID.x;
+#ifdef CB_LUT
+    cb_fill(gl_LocalInvocationIndex, gl_WorkGroupSize.x); barrier();
+#endif
+#ifdef MOE
+    const uint ycol = gl_WorkGroupID.y, xcol = ycol / p.per; WR W = WR(advance(table[p.first + id[ycol]], p.off));
+#else
+    const uint xcol = 0, ycol = 0;
+#endif
+    const uint b0 = part * p.sb / SPLIT, b1 = (part + 1) * p.sb / SPLIT;
+    float sum[C]; [[unroll]] for (int c = 0; c < C; c++) sum[c] = 0.0;
+    for (uint b = b0; b < b1; b++) {
+        const uint o = (tile * p.sb + b) * CB_LINES;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            CB_BLOCK(o, row, j, w0, w1, sm, mn)
+            [[unroll]] for (uint c = 0; c < C; c++) {
+                const uint xi = (xcol + c) * p.xstride + b * 8u + j; int a0 = dot4(w0, xb[xi].hi[0]), a1 = dot4(w1, xb[xi].hi[1]);
+                a0 *= 256; a1 *= 256; if (HI8 == 0) { a0 += dot4(w0, xb[xi].lo[0]); a1 += dot4(w1, xb[xi].lo[1]); }   // HI8: the high bytes alone, 8-bit activations
+                sum[c] += xs[xi].x * (sm.x * float(a0) + sm.y * float(a1));
+#if CB == 3
+                sum[c] += mn.x * xs[xi].y;
+#elif CB == 7
+                const uvec4 one = uvec4(0x01010101u); sum[c] += xs[xi].x * (mn.x * float(dot4(one, xb[xi].hi[0]) * 256 + dot4(one, xb[xi].lo[0])) + mn.y * float(dot4(one, xb[xi].hi[1]) * 256 + dot4(one, xb[xi].lo[1])));
+#endif
+            }
+        }
+    }
+    [[unroll]] for (int c = 0; c < C; c++) acc[c][part * 64 + row] = sum[c];
+    barrier();
+    if (part == 0 && tile * 64 + row < p.rows) {
+        [[unroll]] for (int c = 0; c < C; c++) { float t = 0.0; [[unroll]] for (uint i = 0; i < SPLIT; i++) t += acc[c][i * 64 + row]; y[(ycol + uint(c)) * p.ystride + tile * 64 + row] = t; }
+    }
+}

@@ -1,0 +1,93 @@
+#define _CRT_SECURE_NO_WARNINGS
+// stoker: command line and OpenAI-compatible server.
+//   Qwen 4: --ngram FILE if the table is not part 2 beside the model
+//   stoker run   -m MODEL [-c CTX] [-n MAX] [-t TEMP] [--drafts N] [--no-think] [--raw] PROMPT...
+//   stoker serve -m MODEL [--mtp FILE] [-c CTX] [--port 8080] [--drafts N]          listens on 127.0.0.1 only
+//   stoker tokenize -m MODEL < text
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "json.hpp"
+#include "chat.hpp"
+#include "session.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <fcntl.h>
+#include <io.h>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <random>
+using namespace rx;
+struct Args { double vram = 0; bool kvram = false; uint32_t kv = 16, pass = 0; std::string model, mtp, prompt, usage, state, ngram; uint32_t ctx = 8192, n = 512, drafts = 3, port = 8080; float temp = 0; bool think = true, raw = false; };
+static bool send_all(SOCKET s, std::string_view d) { while (!d.empty()) { const int n = send(s, d.data(), int(std::min<size_t>(d.size(), 1 << 20)), 0); if (n <= 0) return false; d.remove_prefix(size_t(n)); } return true; }
+static bool reply(SOCKET s, int code, const std::string& body) { return send_all(s, "HTTP/1.1 " + std::to_string(code) + (code == 200 ? " OK" : code == 404 ? " Not Found" : code == 400 ? " Bad Request" : " Error") + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body); }
+static std::string error(const std::string& m, const char* type) { return "{\"error\":{\"message\":" + quote(m) + ",\"type\":\"" + type + "\"}}"; }
+static Family family(Session& S) { return chat_family(S.model.file().str("general.architecture"), S.model.file().str("tokenizer.chat_template")); }
+static void handle(SOCKET s, Session& S, const Args& A, const std::string& name) {
+    std::string q; char buf[65536]; size_t head = std::string::npos, len = 0;
+    while (head == std::string::npos || q.size() < head + 4 + len) {
+        const int n = recv(s, buf, sizeof buf, 0); if (n <= 0) return; q.append(buf, size_t(n)); if (q.size() > (64u << 20)) return;
+        if (head == std::string::npos && (head = q.find("\r\n\r\n")) != std::string::npos) { std::string h = q.substr(0, head); for (auto& c : h) c = char(tolower(uint8_t(c))); const size_t k = h.find("content-length:"); if (k != std::string::npos) len = strtoull(h.c_str() + k + 15, nullptr, 10); if (h.find("\r\norigin:") != std::string::npos && h.find("origin: http://127.0.0.1") == std::string::npos && h.find("origin: http://localhost") == std::string::npos) { reply(s, 403, error("cross-origin requests are refused", "forbidden")); return; } }
+        else if (head == std::string::npos && q.size() > 65536) return;
+    }
+    const std::string line = q.substr(0, q.find("\r\n")); const auto is = [&](const char* w) { return line.rfind(w, 0) == 0; };
+    if (is("GET /health ")) { reply(s, 200, "{\"status\":\"ok\"}"); return; }
+    if (is("GET /v1/models ")) { reply(s, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + quote(name) + ",\"object\":\"model\",\"owned_by\":\"local\",\"context_length\":" + std::to_string(S.model.ctx) + "}]}"); return; }
+    const bool chat = is("POST /v1/chat/completions "); if (!chat && !is("POST /v1/completions ")) { reply(s, 404, error("unknown path", "not_found")); return; }
+    bool started = false;
+    try {
+        const Json j = Json::parse(std::string_view(q).substr(head + 4, len)); int32_t raw_bos = -1; std::string text, tail; Ranges foreign; ChatRequest req;
+        if (j.num("n", 1) != 1) throw std::runtime_error("n must be 1");
+        if (chat) {
+            req = chat_request(j, A.think); const ChatPrompt p = render(req, family(S)); text = p.text; tail = p.tail; foreign = p.foreign;
+        } else { const Json* p = j.get("prompt"); if (!p || p->kind != Json::Str) throw std::runtime_error("prompt must be a string"); text = p->s; raw_bos = S.tok.bos(); }
+        GenOpts o; o.drafts = A.drafts; o.max_tokens = uint32_t(std::clamp(j.num("max_completion_tokens", j.num("max_tokens", 2048)), 1.0, 1e6)); o.sample.temperature = float(std::clamp(j.num("temperature", 1.0), 0.0, 5.0)); o.sample.top_p = float(std::clamp(j.num("top_p", 0.95), 0.0, 1.0)); o.sample.min_p = float(std::clamp(j.num("min_p", 0), 0.0, 1.0));
+        o.sample.top_k = uint32_t(std::clamp(j.num("top_k", 20), 0.0, 1024.0)); o.sample.presence = float(std::clamp(j.num("presence_penalty", 0), 0.0, 2.0)); o.sample.seed = j.get("seed") ? uint64_t(j.num("seed", 0)) : std::random_device{}(); o.ignore_eos = j.flag("ignore_eos", false); o.reuse = j.flag("cache_prompt", true);
+        if (auto k = j.get("stop")) { if (k->kind == Json::Str) o.stop = {k->s}; else for (auto& e : k->a) o.stop.push_back(e.s); }
+        const bool stream = j.flag("stream", false); const std::string id = "rx-" + std::to_string(std::random_device{}()), base = "{\"id\":\"" + id + "\",\"object\":\"" + (chat ? (stream ? "chat.completion.chunk" : "chat.completion") : "text_completion") + "\",\"created\":" + std::to_string(time(nullptr)) + ",\"model\":" + quote(name);
+        std::string all; const auto chunk = [&](const std::string& d, const std::string& fin) { return "data: " + base + ",\"choices\":[{\"index\":0," + (chat ? "\"delta\":{" + d + "}" : d.empty() ? "\"text\":\"\"" : d) + ",\"finish_reason\":" + fin + "}]}\n\n"; };
+        auto prompt = S.tok.encode(text, true, foreign); if (raw_bos >= 0 && (prompt.empty() || prompt[0] != raw_bos)) prompt.insert(prompt.begin(), raw_bos); const size_t stable = chat ? prompt.size() : 0; for (auto x : S.tok.encode(tail)) prompt.push_back(x); if (prompt.size() + 16 > S.model.ctx) throw std::runtime_error("prompt has " + std::to_string(prompt.size()) + " tokens, context is " + std::to_string(S.model.ctx));
+        const auto put = [&](const std::string& d) {
+            if (!started) { started = true; if (!send_all(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")) return false; }
+            return send_all(s, chunk(d, "null"));
+        };
+        std::string why, calls; size_t index = 0; AnswerParser parser(req, [&](AnswerParser::Kind k, const std::string& t, const ToolCall* c) {
+            if (k == AnswerParser::Call) { const std::string f = "\"id\":" + quote(c->id) + ",\"type\":\"function\",\"function\":{\"name\":" + quote(c->name) + ",\"arguments\":" + quote(c->args.dump()) + "}}"; if (!stream) { calls += (calls.empty() ? "{" : ",{") + f; return true; } return put("\"tool_calls\":[{\"index\":" + std::to_string(index++) + "," + f + "]"); }
+            if (!stream) { (k == AnswerParser::Text ? all : why) += t; return true; } return put((k == AnswerParser::Text ? "\"content\":" : "\"reasoning_content\":") + quote(t));
+        }, family(S));
+        GenStats st = S.generate(prompt, o, [&](std::string_view t) { if (chat) return parser.feed(t); if (!stream) { all += t; return true; } return put("\"text\":" + quote(t)); }, stable);
+        if (chat) { parser.finish(); if (parser.calls && std::string(st.finish) == "stop") st.finish = "tool_calls"; }
+        const std::string usage = ",\"usage\":{\"prompt_tokens\":" + std::to_string(st.prompt) + ",\"completion_tokens\":" + std::to_string(st.generated) + ",\"total_tokens\":" + std::to_string(st.prompt + st.generated) + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st.reused) + "}}";
+        char tm[200]; std::snprintf(tm, sizeof tm, ",\"timings\":{\"ttft_ms\":%.2f,\"decode_tps\":%.2f,\"steps\":%u}}", st.prefill_s * 1e3, st.generated > 1 ? (st.generated - 1) / std::max(st.decode_s, 1e-9) : 0.0, st.steps);
+        if (stream) { if (!started) send_all(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"); send_all(s, chunk("", quote(st.finish)) + "data: " + base + ",\"choices\":[]" + usage + tm + "\n\ndata: [DONE]\n\n"); }
+        else reply(s, 200, base + ",\"choices\":[{\"index\":0," + (chat ? "\"message\":{\"role\":\"assistant\",\"content\":" + (all.empty() && !calls.empty() ? "null" : quote(all)) + (why.empty() ? "" : ",\"reasoning_content\":" + quote(why)) + (calls.empty() ? "" : ",\"tool_calls\":[" + calls + "]") + "}" : "\"text\":" + quote(all)) + ",\"finish_reason\":" + quote(st.finish) + "}]" + usage + tm);
+        std::fprintf(stderr, "prompt %u (%u reused) in %.0f ms, %u tokens at %.1f t/s, %s\n", st.prompt, st.reused, st.prefill_s * 1e3, st.generated, st.generated > 1 ? (st.generated - 1) / st.decode_s : 0.0, st.finish);
+    } catch (std::exception& e) { if (!started) reply(s, 400, error(e.what(), "invalid_request_error")); std::fprintf(stderr, "request failed: %s\n", e.what()); if (std::string(e.what()).find("failed: -4") != std::string::npos) throw; }
+}
+static int serve(Session& S, const Args& A) {
+    WSADATA w; if (WSAStartup(MAKEWORD(2, 2), &w)) return 1; const SOCKET l = socket(AF_INET, SOCK_STREAM, 0); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(A.port)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(l, reinterpret_cast<sockaddr*>(&a), sizeof a) || listen(l, 16)) { std::fprintf(stderr, "port %u is not available\n", A.port); return 1; }
+    const std::string name = S.model.file().str("general.name", "local"); std::fprintf(stderr, "listening on http://127.0.0.1:%u (one request at a time)\n", A.port);
+    for (;;) { const SOCKET c = accept(l, nullptr, nullptr); if (c == INVALID_SOCKET) continue; const DWORD to = 30000, one = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one); setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof to); setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof to); try { handle(c, S, A, name); } catch (...) { closesocket(c); return 2; } shutdown(c, SD_BOTH); closesocket(c); }
+}
+static std::string single(const std::string& text, bool think, Family q4) { ChatRequest r; r.messages.push_back({"user", text}); if (!think) r.effort = "off"; const ChatPrompt p = render(r, q4); return p.text + p.tail; }
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8); Args A; const std::string cmd = argc > 1 ? argv[1] : "";
+    for (int i = 2; i < argc; i++) { const std::string a = argv[i]; const auto v = [&] { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "-m") A.model = v(); else if (a == "--mtp") A.mtp = v(); else if (a == "--expert-vram") A.vram = atof(v()); else if (a == "--expert-usage") A.usage = v(); else if (a == "--ngram") A.ngram = v(); else if (a == "--kv-bits") A.kv = uint32_t(atoi(v())); else if (a == "--kv-ram") A.kvram = true; else if (a == "--state") A.state = v(); else if (a == "--pass") A.pass = uint32_t(atoi(v())); else if (a == "-c") A.ctx = uint32_t(atoi(v())); else if (a == "-n") A.n = uint32_t(atoi(v())); else if (a == "-t") A.temp = float(atof(v())); else if (a == "--drafts") A.drafts = uint32_t(atoi(v())); else if (a == "--port") A.port = uint32_t(atoi(v())); else if (a == "--no-think") A.think = false; else if (a == "--raw") A.raw = true; else A.prompt += (A.prompt.empty() ? "" : " ") + a; }
+    if (A.model.empty() || (cmd != "run" && cmd != "serve" && cmd != "tokenize" && cmd != "render") || (A.drafts && LM::batch(A.drafts + 1) != A.drafts + 1)) { std::puts("stoker run|serve|tokenize -m MODEL [-c CTX] [-n MAX] [-t TEMP] [--drafts 0|1|2|3|5|7] [--port P] [--no-think] [--raw] PROMPT"); return 2; }
+    try {
+        if (cmd == "tokenize") { _setmode(_fileno(stdin), _O_BINARY); const std::string t{std::istreambuf_iterator<char>(std::cin), {}}; Gguf f(A.model); Tokenizer k(f); if (A.raw) { const ChatPrompt p = render(chat_request(Json::parse(t), A.think), chat_family(f.str("general.architecture"), f.str("tokenizer.chat_template"))); for (auto x : k.encode(p.text, true, p.foreign)) std::printf("%d ", x); std::puts(""); return 0; }   // --raw: stdin is a chat request, for tests
+            for (auto x : k.encode(t)) std::printf("%d ", x); std::puts(""); return 0; }
+        if (cmd == "render") { _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); const std::string t{std::istreambuf_iterator<char>(std::cin), {}}; const ChatPrompt p = render(chat_request(Json::parse(t), A.think), A.model == "qwen38" ? Family::Qwen38 : chat_family(A.model, "")); std::fwrite((p.text + p.tail).data(), 1, p.text.size() + p.tail.size(), stdout); return 0; }   // for tests/test_chat.py: -m qwen4 or -m qwen35
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH); std::string dir; for (wchar_t* p = exe; *p; p++) dir += char(*p); dir.resize(dir.find_last_of('\\'));
+        Device d(dir + "\\shaders"); auto S = std::make_unique<Session>(d, ModelOpts{A.model, A.mtp, A.ctx, A.vram, A.usage, A.kv, A.kvram, A.pass, A.ngram}); std::fprintf(stderr, "%s, loaded in %.1f s, %.2f GB on the GPU\n", d.name.c_str(), S->model.stats.load_s, d.allocated() / 1e9);
+        S->model.warmup(A.drafts); if (!A.state.empty()) S->keep_in(A.state); if (cmd == "serve") return serve(*S, A);
+        GenOpts o; o.max_tokens = A.n; o.drafts = A.drafts; o.sample.temperature = A.temp; o.sample.top_p = 0.95f; o.sample.seed = std::random_device{}();
+        const GenStats st = S->generate(S->tok.encode(A.raw ? A.prompt : single(A.prompt, A.think, family(*S))), o, [](std::string_view t) { fwrite(t.data(), 1, t.size(), stdout); fflush(stdout); return true; });
+        std::fprintf(stderr, "\n[%u prompt tokens in %.0f ms, %u tokens at %.1f t/s]\n", st.prompt, st.prefill_s * 1e3, st.generated, st.generated > 1 ? (st.generated - 1) / st.decode_s : 0.0);
+    } catch (std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 1; }
+}

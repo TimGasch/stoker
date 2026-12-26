@@ -1,0 +1,28 @@
+// Finds the digit where the running count from above reaches the budget; clears the histogram. PASS as in qsa_hist. y = token.
+// After pass 2, st = (threshold bits, how many scores equal to the threshold are still taken).
+// Two-level search with subgroup sums: each lane first adds up 1/64 of the bins, then the lanes share the bins of the hit.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint PASS = 0;
+layout(binding = 0, std430) buffer H { uint hist[]; };
+layout(binding = 1, std430) buffer Z { uint st[]; };
+layout(push_constant) uniform P { uint budget; } p;
+const uint N = PASS == 0 ? 8192 : PASS == 1 ? 4096 : 128, G = N / 64;
+void main() {
+    // lane 0 looks at the highest bins, so that exclusive sums count from above
+    const uint t = gl_WorkGroupID.y, base = t * 8192, l = gl_SubgroupInvocationID, left = PASS == 0 ? p.budget : st[t * 2 + 1], pre = st[t * 2]; uint s = 0;
+    for (uint i = 0; i < G; i++) s += hist[base + N - 1 - (l * G + i)];
+    const uint above = subgroupExclusiveAdd(s), hit = subgroupMin(above + s >= left ? l : 63u), a0 = subgroupMax(l == hit ? above : 0u);
+    uint c = 0, run = a0, digit = 0, rest = 1; bool found = false;
+    for (uint k = 0; k < G; k += 64) {                 // up to 128 bins of the hit, 64 at a time
+        const uint j = k + l, bin = N - 1 - (hit * G + j); c = j < G ? hist[base + bin] : 0;
+        const uint e = run + subgroupExclusiveAdd(c), w = subgroupMin(!found && j < G && e + c >= left ? l : 0xffffffffu);
+        if (w != 0xffffffffu && !found) { digit = subgroupMax(l == w ? bin : 0u); rest = subgroupMax(l == w ? left - e : 0u); found = true; }
+        run += subgroupAdd(c);
+    }
+    if (subgroupElect()) { st[t * 2] = PASS == 0 ? digit : PASS == 1 ? pre << 12 | digit : pre << 7 | digit; st[t * 2 + 1] = rest; }
+    for (uint i = l; i < N; i += 64) hist[base + i] = 0;
+}

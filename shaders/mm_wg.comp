@@ -1,0 +1,137 @@
+//! mm_wg_k4_n1 -DNT=1
+//! mm_wg_k4_n2 -DNT=2
+//! mm_wg_k6_n1 -DNT=1 -DQ6
+//! mm_wg_k6_n2 -DNT=2 -DQ6
+//! mm_wg_k5_n1 -DNT=1 -DQ5
+//! mm_wg_k40_n1 -DNT=1 -DQ40
+//! mm_wg_k8_n1 -DNT=1 -DQ8
+//! mm_wg_kx_n1 -DNT=1 -DKX
+//! mm_wg_cb12_n1 -DNT=1 -DCB=12
+//! mm_wg_cb13_n1 -DNT=1 -DCB=13
+//! mm_wg_cb11_n1 -DNT=1 -DCB=11
+//! mm_wg_cb9_n1 -DNT=1 -DCB=9
+//! mm_wg_cb0_n1 -DNT=1 -DCB=0
+//! mm_wg_cb1_n1 -DNT=1 -DCB=1
+//! mm_wg_cb2_n1 -DNT=1 -DCB=2
+//! mm_wg_cb3_n1 -DNT=1 -DCB=3
+//! mm_wg_cb4_n1 -DNT=1 -DCB=4
+//! mm_wg_cb5_n1 -DNT=1 -DCB=5
+//! mm_wg_cb6_n1 -DNT=1 -DCB=6
+//! mm_wg_cb7_n1 -DNT=1 -DCB=7
+//! mm_wg_cb8_n1 -DNT=1 -DCB=8
+// Y = W * X for many activation columns (prefill), weights in any of the tile layouts of src/tile.hpp.
+// A workgroup of SG wave32 subgroups owns one tile of 64 rows and SG*16*NT columns. All lanes together expand 64x64 weights to f16 in
+// shared memory, then every subgroup multiplies them with its own columns on the matrix cores. The expansion is thus shared by all columns.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#include "k4.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer W { uvec4 w[]; };
+layout(binding = 0, std430) readonly buffer W1 { uint w1[]; };
+layout(binding = 1, std430) readonly buffer X { float16_t x[]; };     // [col][K], permuted in groups of 8 (0 2 4 6 1 3 5 7)
+layout(binding = 2, std430) writeonly buffer Y { float y[]; };        // [col][row]
+layout(push_constant) uniform P { uint rows, sb, cols; } p;
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#ifdef KX
+const float NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+#endif
+#ifdef CB
+#define CBB 3
+#define WGT w
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#include "cb.glsl"
+#endif
+shared uvec4 sa[64 * 8];                             // [K group of 8][row]: 8 expanded weights as f16 pairs
+void expand(uint b, uint c, uint tile) {             // chunk c (0..3) of 64 weights in super-block b; 256 lanes = 64 rows x 4 parts of 16
+    const uint row = gl_LocalInvocationIndex & 63u, part = gl_LocalInvocationIndex >> 6;
+#ifdef Q6
+    const uint L = 13u * 64u + 16u, o = (tile * p.sb + b) * L;
+    const uvec4 lo = w[o + 64u + c * 192u + (part >> 1) * 64u + row], hi = w[o + 192u + c * 192u + row];
+    const uint sc = w1[(o + row) * 4u + c], H = hi[part]; const float d = unpackHalf2x16(w1[(o + 832u) * 4u + row]).x;
+    const f16vec2 s = f16vec2(float(bitfieldExtract(int(sc), int(8u * part), 8)) * d), base = f16vec2(1056.0), m = f16vec2(0);
+#elif defined(KX)
+    const uint o = (tile * p.sb + b) * 544u, j = 2u * c + (part >> 1), sh = 16u + 6u * j; const uvec4 hh = w[o + (row >> 1)], q = w[o + 32u + j * 64u + row]; const uvec2 h = (row & 1u) == 0 ? hh.xy : hh.zw;
+    const float s = unpackHalf2x16(h.x).x * (float((sh >= 32u ? h.y >> (sh - 32u) : sh > 26u ? (h.x >> sh) | (h.y << (32u - sh)) : h.x >> sh) & 63u) - 32.0);
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        const uint l = q[(part & 1u) * 2u + i]; uvec4 r;
+        [[unroll]] for (uint e = 0; e < 4; e++) r[e] = packHalf2x16(vec2(NL[(l >> (16u * (e & 1u) + 4u * (e >> 1))) & 15u], NL[(l >> (16u * (e & 1u) + 4u * (e >> 1) + 8u)) & 15u]) * s);
+        sa[(part * 2u + i) * 64u + row] = r;
+    }
+}
+#define EXPANDED
+#elif defined(CB)
+    { CB_BLOCK((tile * p.sb + b) * CB_LINES, row, 2u * c + (part >> 1), w0, w1, sm, mn)
+    const uvec4 q = (part & 1u) == 0 ? w0 : w1; const float s = (part & 1u) == 0 ? sm.x : sm.y, m = (part & 1u) == 0 ? mn.x : mn.y;
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        uvec4 r; [[unroll]] for (uint e = 0; e < 4; e++) { const int v = int(q[2u * i + (e & 1u)]), k = int(8u * (e >> 1)); r[e] = packHalf2x16(vec2(float(bitfieldExtract(v, k, 8)), float(bitfieldExtract(v, k + 16, 8))) * s + m); }
+        sa[(part * 2u + i) * 64u + row] = r;
+    } }
+}
+#define EXPANDED
+#elif defined(Q8)
+    const uint o = (tile * p.sb + b) * 17u * 64u + row, j = 2u * c + (part >> 1); const uvec4 q = w[o + 64u + (2u * j + (part & 1u)) * 64u];
+    const f16vec2 s = f16vec2(unpackHalf2x16(w[o][j >> 1] >> (16u * (j & 1u))).x);
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        uvec4 r; [[unroll]] for (uint e = 0; e < 4; e++) {              // same weight order as below: 0 2 | 4 6 | 1 3 | 5 7
+            const int v = int(q[2u * i + (e & 1u)]); const int k = int(8u * (e >> 1));
+            r[e] = packFloat2x16(f16vec2(float16_t(bitfieldExtract(v, k, 8)), float16_t(bitfieldExtract(v, k + 16, 8))) * s);
+        }
+        sa[(part * 2u + i) * 64u + row] = r;
+    }
+}
+#define EXPANDED
+#else
+#ifdef Q5
+    const uint o = (tile * p.sb + b) * 704u + row, j = 2u * c + (part >> 1), H = w[o + 576u + (j >> 2) * 64u][j & 3u];
+#else
+    const uint o = (tile * p.sb + b) * 576u + row, j = 2u * c + (part >> 1);
+#endif
+    const uvec4 h = w[o], lo = w[o + 64u + j * 64u];
+#ifdef Q40
+    const vec2 q = unpackHalf2x16(h[j >> 1] >> (16u * (j & 1u))).x * vec2(1.0, 8.0);
+#else
+    const vec2 q = vec2(scmn(h, j)) * unpackHalf2x16(h.x);
+#endif
+    const f16vec2 s = f16vec2(q.x), base = f16vec2(1024.0), m = f16vec2(-q.y);
+#endif
+#ifndef EXPANDED
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        const uint l = lo[(part & 1u) * 2u + i]; uvec4 r;
+        [[unroll]] for (uint e = 0; e < 4; e++) {
+            uint v = (l >> (4 * e)) & 0x000f000fu;
+#ifdef Q6
+            v |= (((H >> (8 * (e >> 1) + 2 * (2 * i + (e & 1)))) & 0x00030003u) ^ 0x00020002u) << 4;
+#endif
+#ifdef Q5
+            v |= ((H >> (8 * (e >> 1) + 2 * ((part & 1u) * 2u + i) + (e & 1))) & 0x00010001u) << 4;
+#endif
+            r[e] = packFloat2x16(fma(unpackFloat2x16(v | 0x64006400u) - base, s, m));   // 0x6400 = 1024.0: the code sits in the last mantissa bits
+        }
+        sa[(part * 2u + i) * 64u + row] = r;
+    }
+}
+#endif
+void main() {
+    const uint tile = gl_WorkGroupID.x, K = p.sb * 256u, col = gl_WorkGroupID.y * (gl_NumSubgroups * 16u * NT) + gl_SubgroupID * 16u * NT, lane = gl_SubgroupInvocationID & 15u;
+    const bool on = col < p.cols;
+    MC c[4 * NT]; [[unroll]] for (int i = 0; i < 4 * NT; i++) c[i] = MC(0.0);
+    for (uint b = 0; b < p.sb; b++) [[dont_unroll]] for (uint q = 0; q < 4; q++) {
+        barrier(); expand(b, q, tile); barrier();
+        if (on) [[unroll]] for (uint k = 0; k < 4; k++) {
+            MB xb[NT]; [[unroll]] for (uint n = 0; n < NT; n++) coopMatLoad(xb[n], x, (col + 16u * n) * K + b * 256u + q * 64u + 16u * k, K, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint g = 0; g < 4; g++) {
+                MA a; const uvec4 v0 = sa[(2u * k) * 64u + 16u * g + lane], v1 = sa[(2u * k + 1u) * 64u + 16u * g + lane];
+                [[unroll]] for (int e = 0; e < 4; e++) { const f16vec2 t0 = unpackFloat2x16(v0[e]), t1 = unpackFloat2x16(v1[e]); a[2 * e] = t0.x; a[2 * e + 1] = t0.y; a[8 + 2 * e] = t1.x; a[9 + 2 * e] = t1.y; }
+                [[unroll]] for (uint n = 0; n < NT; n++) c[4 * n + g] = coopMatMulAdd(a, xb[n], c[4 * n + g]);
+            }
+        }
+    }
+    if (on) [[unroll]] for (uint n = 0; n < NT; n++) [[unroll]] for (uint g = 0; g < 4; g++) coopMatStore(c[4 * n + g], y, (col + 16u * n) * p.rows + tile * 64u + 16u * g, p.rows, gl_CooperativeMatrixLayoutColumnMajor);
+}

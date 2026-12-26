@@ -1,0 +1,12 @@
+// gelu(gate) * up -> matrix input (tanh form of gelu). x = group of 64 blocks of 32 values.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer G { float g[]; };
+layout(binding = 1, std430) readonly buffer Y { float y[]; };
+layout(binding = 2, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 3, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint blocks, in_, out_; } p;     // blocks to write; blocks per row of the input and of the output (the rest of a row is zero)
+#include "fx.glsl"
+void main() { const uint b = gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex; if (b >= p.blocks) return; const uint c = b % p.out_, z = b / p.out_ * p.in_ + c; const bool on = c < p.in_; float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) { const float a = on ? g[z * 32 + i] : 0.0; v[i] = 0.5 * a * (1.0 + tanh(clamp(0.79788456080286535 * a * (1.0 + 0.044715 * a * a), -20.0, 20.0))) * (on ? y[z * 32 + i] : 0.0); } put_block(b, v); }

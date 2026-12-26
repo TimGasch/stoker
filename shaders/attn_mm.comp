@@ -1,0 +1,147 @@
+//! am_prep -DSTAGE=0
+//! am_score -DSTAGE=1
+//! am_soft -DSTAGE=2
+//! am_value -DSTAGE=3
+//! am_out -DSTAGE=4
+//! am_outq -DSTAGE=4 -DKV4
+//! am_expand -DSTAGE=5
+// Attention for prefill as matrix products on the matrix cores, over the cache in slices of SL positions (rows = tokens * query heads that share a
+// key/value head; R rows per key/value head, a multiple of 128):
+//   0 prep   queries -> half floats, grouped by key/value head      x = query head, y = token (up to the padded count)
+//   1 score  S = Q K^T of the slice                                 x = 256 positions, y = 128 rows, z = key/value head
+//   2 soft   running softmax: P = exp(S - m), m = maximum so far    x = row, y = key/value head
+//   3 value  O = O * exp(m_old - m) + P V                           y = 64 rows, z = key/value head
+//   4 out    O / sum * sigmoid(gate) -> matrix input                x = query head, y = token
+//   5 expand (4-bit cache only, before 1) keys and values of the slice -> half floats   x = position in the slice, y = key/value head
+// Positions that a token must not see get P = 0; the caches are zeroed once, so that nothing beyond the text is not a number.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+const uint SL = 1024;
+layout(push_constant) uniform P_ { uint heads, share, ctx, T, R, s0; int off; uint first; } p;   // T = real tokens, s0 = first position of the slice
+#if STAGE == 0
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][heads][256]
+layout(binding = 1, std430) writeonly buffer F { f16vec4 qf[]; };   // [kv head][R][64]
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationIndex, i = (t * p.heads + hd) * 256 + l * 4;
+    qf[((hd / p.share) * p.R + t * p.share + hd % p.share) * 64 + l] = t < p.T ? f16vec4(vec4(q[i], q[i + 1], q[i + 2], q[i + 3]) * 0.0625) : f16vec4(0);
+}
+#elif STAGE == 1 || STAGE == 3
+// Tiles of ROWS x 256 results per workgroup, one wave32 subgroup per 64 x 64. All lanes copy the inputs of the next 32 inner indices to shared
+// memory, the subgroups read them there. Without this every subgroup reads its inputs from the L2 cache, whose bandwidth then limits the matrix cores.
+#if STAGE == 1
+const uint ROWS = 128, INNER = 256;
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer F { uvec4 fa[]; };      // queries [kv head][R][256] half floats
+layout(binding = 1, std430) readonly buffer K { uvec4 fb[]; };      // keys [kv head][pos][256]
+layout(binding = 2, std430) writeonly buffer S { float s[]; };      // [kv head][R][SL]
+#else
+const uint ROWS = 64, INNER = SL;
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer PB { uvec4 fa[]; };     // [kv head][R][SL]
+layout(binding = 1, std430) readonly buffer V { uvec4 fb[]; };      // [kv head][pos][256]
+layout(binding = 2, std430) readonly buffer M { vec4 st[]; };
+layout(binding = 3, std430) buffer O { float o[]; };                // [kv head][R][256]
+#endif
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#if STAGE == 3
+shared float tmp[1024];
+#endif
+shared uvec4 la[ROWS * 4], lb[1024];                                // 32 inner indices: left rows; right columns (score) or rows (value)
+void main() {
+    const uint kh = gl_WorkGroupID.z, r0 = gl_WorkGroupID.y * ROWS, sr = gl_SubgroupID / 4 * 64, sc = gl_SubgroupID % 4 * 64, n = gl_LocalInvocationIndex;
+#if STAGE == 1
+    const uint c0 = gl_WorkGroupID.x * 256, ao = (kh * p.R + r0) * 32, bo = (kh * p.ctx + p.s0 + c0) * 32, as = 32;
+#else
+    const uint ao = (kh * p.R + r0) * (SL / 8), bo = (kh * p.ctx + p.s0) * 32, as = SL / 8;
+#endif
+    ACC c[16]; [[unroll]] for (uint i = 0; i < 16; i++) c[i] = ACC(0.0);
+    [[dont_unroll]] for (uint k = 0; k < INNER; k += 32) {
+        barrier();
+        [[unroll]] for (uint i = 0; i < ROWS * 4 / gl_WorkGroupSize.x; i++) { const uint e = i * gl_WorkGroupSize.x + n; la[e] = fa[ao + (e >> 2) * as + k / 8 + (e & 3u)]; }
+#if STAGE == 1
+        [[unroll]] for (uint i = 0; i < 1024 / gl_WorkGroupSize.x; i++) { const uint e = i * gl_WorkGroupSize.x + n; lb[e] = fb[bo + (e >> 2) * 32 + k / 8 + (e & 3u)]; }
+#else
+        [[unroll]] for (uint i = 0; i < 1024 / gl_WorkGroupSize.x; i++) { const uint e = i * gl_WorkGroupSize.x + n; lb[e] = fb[bo + k * 32 + e]; }
+#endif
+        barrier();
+        [[unroll]] for (uint h = 0; h < 2; h++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[4]; coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                coopMatLoad(a[i], la, (sr + i * 16) * 4 + h * 2, 4u, gl_CooperativeMatrixLayoutRowMajor);
+#if STAGE == 1
+                coopMatLoad(b[i], lb, (sc + i * 16) * 4 + h * 2, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+                coopMatLoad(b[i], lb, h * 16 * 32 + (sc + i * 16) / 8, 32u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            }
+            [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) c[i * 4 + j] = coopMatMulAdd(a[i], b[j], c[i * 4 + j]);
+        }
+    }
+#if STAGE == 1
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) coopMatStore(c[i * 4 + j], s, (kh * p.R + r0 + sr + i * 16) * SL + c0 + sc + j * 16, SL, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    // new sum = old sum * factor + this slice, in place: the old values are loaded as matrices, the factor belongs to the row
+    const uint l = gl_SubgroupInvocationID;
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) {
+        const uint q = i * 4 + j, x = (kh * p.R + r0 + sr + i * 16) * 256 + sc + j * 16; barrier(); coopMatStore(c[q], tmp, gl_SubgroupID * 256, 16u, gl_CooperativeMatrixLayoutRowMajor); barrier();
+        [[unroll]] for (uint e = 0; e < 8; e++) { const uint m = e * 32 + l, y = x + (m >> 4) * 256 + (m & 15u); const float v = tmp[gl_SubgroupID * 256 + m]; o[y] = p.first != 0 ? v : o[y] * st[kh * p.R + r0 + sr + i * 16 + (m >> 4)].z + v; }
+    }
+#endif
+}
+#elif STAGE == 2
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer S { float s[]; };
+layout(binding = 1, std430) writeonly buffer PB { float16_t pr[]; };// [kv head][R][SL]
+layout(binding = 2, std430) buffer M { vec4 st[]; };                // [kv head][R]: maximum, sum, factor for the old sums
+layout(binding = 3, std430) readonly buffer U { uint pos0; };
+void main() {
+    const uint r = gl_WorkGroupID.y * p.R + gl_WorkGroupID.x, l = gl_SubgroupInvocationID, t = gl_WorkGroupID.x / p.share; const uint last = t < p.T ? uint(int(pos0) + p.off) + t + 1 : 0;
+    float v[SL / 64], m = -1e30; [[unroll]] for (uint i = 0; i < SL / 64; i++) { const uint c = i * 64 + l; v[i] = p.s0 + c < last ? s[r * SL + c] : -1e30; m = max(m, v[i]); }
+    const float mo = p.s0 == 0 ? -1e30 : st[r].x, zo = p.s0 == 0 ? 0.0 : st[r].y; m = max(mo, subgroupMax(m)); const float f = m < -1e29 ? 1.0 : exp(mo - m);
+    float z = 0.0; [[unroll]] for (uint i = 0; i < SL / 64; i++) { const float e = v[i] < -1e29 ? 0.0 : exp(v[i] - m); z += e; pr[r * SL + i * 64 + l] = float16_t(e); }
+    z = subgroupAdd(z); if (l == 0) st[r] = vec4(m, zo * f + z, f, 0);
+}
+#elif STAGE == 5
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer KQ { uint kq[]; };      // [kv head][pos][34], see kvq.glsl
+layout(binding = 1, std430) readonly buffer VQ { uint vq[]; };
+layout(binding = 2, std430) writeonly buffer KX { f16vec4 kx[]; };  // [kv head][SL][64]
+layout(binding = 3, std430) writeonly buffer VX { f16vec4 vx[]; };
+#include "kvq.glsl"
+float level(uint c) { return c < 8 ? -LV[7u - c] : LV[c - 8u]; }
+vec4 take(uint w, uint sc, uint l) { const uint c = w >> (16u * (l & 1u)); return vec4(level(c & 15u), level((c >> 4) & 15u), level((c >> 8) & 15u), level((c >> 12) & 15u)) * unpackHalf2x16(sc)[(l >> 4) & 1u]; }
+void main() {
+    const uint c = gl_WorkGroupID.x, kh = gl_WorkGroupID.y, l = gl_LocalInvocationIndex, z = (kh * p.ctx + p.s0 + c) * KVW, o = (kh * SL + c) * 64 + l;
+    kx[o] = f16vec4(take(kq[z + l / 2], kq[z + 32 + (l >> 5)], l)); vx[o] = f16vec4(take(vq[z + l / 2], vq[z + 32 + (l >> 5)], l));
+}
+#else
+layout(local_size_x = 64) in;
+#ifdef KV4
+#include "kvq.glsl"
+#endif
+layout(binding = 0, std430) readonly buffer O { float o[]; };
+layout(binding = 1, std430) readonly buffer M { vec4 st[]; };
+layout(binding = 2, std430) readonly buffer G { float g[]; };       // [T][heads][512], gate in the upper half
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer XS { vec2 xs[]; };
+#include "fx.glsl"
+shared float res[256];
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationIndex, r = (hd / p.share) * p.R + t * p.share + hd % p.share, go = (t * p.heads + hd) * 512 + 256; const float n = 1.0 / st[r].y;
+    vec4 v4 = vec4(o[r * 256 + l * 4], o[r * 256 + l * 4 + 1], o[r * 256 + l * 4 + 2], o[r * 256 + l * 4 + 3]) * n;
+#ifdef KV4
+    v4 = wht(v4, gl_SubgroupInvocationID);
+#endif
+    [[unroll]] for (uint i = 0; i < 4; i++) res[l * 4 + i] = v4[i] / (1.0 + exp(-g[go + l * 4 + i]));
+    barrier();
+    if (l < 8) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[l * 32 + i]; put_block((t * p.heads + hd) * 8 + l, v); }
+}
+#endif

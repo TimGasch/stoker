@@ -1,0 +1,28 @@
+// NemoChonk recurrent layer, part 2: three delta updates per token and head. Decay before the first, read-out after the last:
+//   S = e^g S;  3 x: S += k * beta (v - k.S);  out = S.q / sqrt(128).   State [head][64 columns][128 rows]. x = group of 4 columns, y = head.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer X { float x[]; };       // [T][16896]: q [24][128] | k [3][24][128] | v [3][24][64]
+layout(binding = 1, std430) buffer S { float st[]; };
+layout(binding = 2, std430) readonly buffer A { float al[]; };      // [T][as]
+layout(binding = 3, std430) readonly buffer B { float be[]; };      // [T][bs], [step][head]
+layout(binding = 4, std430) readonly buffer D { float dt[]; };
+layout(binding = 5, std430) readonly buffer E { float sa[]; };
+layout(binding = 6, std430) writeonly buffer O { float o[]; };      // [T][24][64]
+layout(push_constant) uniform P { uint T, as, bs; } p;
+void main() {
+    const uint c0 = gl_WorkGroupID.x * 4, hd = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, b0 = hd * 8192; vec2 s[4];
+    [[unroll]] for (uint c = 0; c < 4; c++) s[c] = vec2(st[b0 + (c0 + c) * 128 + l], st[b0 + (c0 + c) * 128 + 64 + l]);
+    for (uint t = 0; t < p.T; t++) {
+        const uint r = t * 16896; const float a = al[t * p.as + hd] + dt[hd], g = exp((a > 0.0 ? a + log(1.0 + exp(-a)) : log(1.0 + exp(a))) * sa[hd]); [[unroll]] for (uint c = 0; c < 4; c++) s[c] *= g;
+        [[unroll]] for (uint e = 0; e < 3; e++) {
+            const uint ko = r + 3072 + (e * 24 + hd) * 128, vo = r + 12288 + (e * 24 + hd) * 64; const vec2 k = vec2(x[ko + l], x[ko + 64 + l]); const float b = 1.0 / (1.0 + exp(-be[t * p.bs + e * 24 + hd]));
+            [[unroll]] for (uint c = 0; c < 4; c++) s[c] += k * ((x[vo + c0 + c] - subgroupAdd(dot(s[c], k))) * b);
+        }
+        const uint qo = r + hd * 128; const vec2 q = vec2(x[qo + l], x[qo + 64 + l]);
+        [[unroll]] for (uint c = 0; c < 4; c++) { const float v = subgroupAdd(dot(s[c], q)) * 0.08838834764831845; if (l == c) o[(t * 24 + hd) * 64 + c0 + c] = v; }
+    }
+    [[unroll]] for (uint c = 0; c < 4; c++) { st[b0 + (c0 + c) * 128 + l] = s[c].x; st[b0 + (c0 + c) * 128 + 64 + l] = s[c].y; }
+}

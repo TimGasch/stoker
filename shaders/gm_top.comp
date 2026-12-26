@@ -1,0 +1,18 @@
+// Gemma 4 router: the 8 largest of 128 logits, softmax over them, times the scale of the expert. Counts expert use. x = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer L { float l[]; };       // [T][128]
+layout(binding = 1, std430) readonly buffer S { float es[]; };
+layout(binding = 2, std430) writeonly buffer E { uint id[]; };      // [T][8]
+layout(binding = 3, std430) writeonly buffer W { float wt[]; };
+layout(binding = 4, std430) buffer C { uint use[]; };               // [layer][128]
+layout(push_constant) uniform P { uint layer; } p;
+void main() {
+    const uint t = gl_WorkGroupID.x, i = gl_SubgroupInvocationID; vec2 v = vec2(l[t * 128 + i], l[t * 128 + 64 + i]); float b[8], z = 0.0; uint k[8];
+    [[unroll]] for (uint e = 0; e < 8; e++) { const float m = subgroupMax(max(v.x, v.y)); const uint c = subgroupMin(v.x == m ? i : v.y == m ? 64 + i : 0xffffffffu); b[e] = m; k[e] = c; if (c == i) v.x = -1e38; if (c == 64 + i) v.y = -1e38; }
+    if (!subgroupElect()) return;
+    [[unroll]] for (uint e = 0; e < 8; e++) z += exp(b[e] - b[0]);
+    [[unroll]] for (uint e = 0; e < 8; e++) { id[t * 8 + e] = k[e]; wt[t * 8 + e] = exp(b[e] - b[0]) / z * es[k[e]]; atomicAdd(use[p.layer * 128 + k[e]], 1u); }
+}

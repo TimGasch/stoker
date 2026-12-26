@@ -1,0 +1,15 @@
+// Marks blocks above the threshold in one bitmap and blocks equal to it in a second one (both cleared by the caller).
+// x = group of 256 blocks, y = token.
+#version 460
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint UNIT = 4;         // positions per candidate: blocks of 4 (Qwen 4) or single tokens (NemoChonk)
+layout(binding = 0, std430) readonly buffer S { uint sc[]; };
+layout(binding = 1, std430) readonly buffer Z { uint st[]; };
+layout(binding = 2, std430) buffer M { uint map[]; };               // [T][2][words]
+layout(binding = 3, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint blocks, t0, words; } p;
+void main() {
+    const uint t = gl_WorkGroupID.y, n = (pos + p.t0 + t + 1) / UNIT, b = gl_WorkGroupID.x * 256 + gl_LocalInvocationIndex; if (b >= n) return;
+    const uint v = sc[t * p.blocks + b], th = st[t * 2]; if (v < th) return;
+    atomicOr(map[(t * 2 + (v == th ? 1u : 0u)) * p.words + (b >> 5)], 1u << (b & 31u));
+}

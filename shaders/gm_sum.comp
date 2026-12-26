@@ -1,0 +1,9 @@
+// Weighted sum of 8 expert results. x = group of 256 values, y = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer D { float d[]; };       // [T][8][n]
+layout(binding = 1, std430) readonly buffer W { float wt[]; };
+layout(binding = 2, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() { const uint t = gl_WorkGroupID.y, i = gl_GlobalInvocationID.x; if (i >= p.n) return; float s = 0.0; [[unroll]] for (uint e = 0; e < 8; e++) s += wt[t * 8 + e] * d[(t * 8 + e) * p.n + i]; y[t * p.n + i] = s; }

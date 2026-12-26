@@ -1,0 +1,23 @@
+// NemoChonk router: sigmoid of 512 logits; the 10 largest of sigmoid + bias are chosen, weights = sigmoid / sum * scale. Counts expert use. x = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer L { float lo[]; };      // [T][512]
+layout(binding = 1, std430) readonly buffer B { float bias[]; };
+layout(binding = 2, std430) writeonly buffer E { uint id[]; };      // [T][10]
+layout(binding = 3, std430) writeonly buffer W { float wt[]; };     // [T][10]
+layout(binding = 4, std430) buffer C { uint use[]; };               // [layer][512]
+layout(push_constant) uniform P { uint layer; float scale; } p;
+void main() {
+    const uint t = gl_WorkGroupID.x, i = gl_SubgroupInvocationID; float pr[8], v[8]; [[unroll]] for (uint j = 0; j < 8; j++) { const uint e = j * 64 + i; pr[j] = 1.0 / (1.0 + exp(-lo[t * 512 + e])); v[j] = pr[j] + bias[e]; }
+    float b[10], z = 0.0; uint k[10];
+    [[unroll]] for (uint e = 0; e < 10; e++) {
+        float m = -1e38; [[unroll]] for (uint j = 0; j < 8; j++) m = max(m, v[j]); m = subgroupMax(m); uint c = 0xffffffffu;
+        [[unroll]] for (int j = 7; j >= 0; j--) if (v[j] == m) c = uint(j) * 64 + i;
+        c = subgroupMin(c); float q = 0.0; if ((c & 63u) == i) { [[unroll]] for (uint j = 0; j < 8; j++) if (j == c >> 6) { q = pr[j]; v[j] = -1e38; } }
+        b[e] = subgroupAdd(q); k[e] = c; z += b[e];
+    }
+    if (!subgroupElect()) return; z = p.scale / max(z, 6.103515625e-5);
+    [[unroll]] for (uint e = 0; e < 10; e++) { id[t * 10 + e] = k[e]; wt[t * 10 + e] = b[e] * z; atomicAdd(use[p.layer * 512 + k[e]], 1u); }
+}

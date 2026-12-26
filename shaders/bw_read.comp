@@ -1,0 +1,15 @@
+// Sequential read of a buffer: every invocation xors a contiguous-per-workgroup slice. Measures read bandwidth.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint STEPS = 256;      // uvec4 per invocation
+layout(binding = 0, std430) readonly buffer A { uvec4 a[]; };
+layout(binding = 1, std430) buffer R { uint r[]; };
+layout(push_constant) uniform P { uint base; } p;
+void main() {
+    uvec4 x = uvec4(0);
+    uint o = p.base + gl_WorkGroupID.x * 64u * STEPS + gl_LocalInvocationID.x;
+    [[unroll]] for (uint i = 0; i < STEPS; i++) x ^= a[o + i * 64u];
+    uint y = x.x ^ x.y ^ x.z ^ x.w;
+    if (y == 0x9e3779b9u) r[gl_WorkGroupID.x & 1023u] = y;
+}

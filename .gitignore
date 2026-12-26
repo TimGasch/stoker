@@ -1,0 +1,30 @@
+build/
+refs/
+tmp/
+coord/
+__pycache__/
+*.obj
+*.pdb
+*.spv
+third_party_build/
+models/
+build_dev/
+build_dev2/
+build_dev3/
+build_*/
+
+# Local weights, downloads and model caches
+*.gguf*
+*.safetensors*
+*.ggml
+*.bin
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.part
+*.exe
+*.dll
+.env
+# Mixed-source evaluation corpus
+/bench/ppl_text.txt

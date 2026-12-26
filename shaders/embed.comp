@@ -1,0 +1,38 @@
+//! embed
+//! embed_q5 -DQ5
+//! embed_q2 -DQ2
+//! embed_bf -DBF
+// Token embeddings: rows below NSUB are expanded on the GPU from the raw GGUF Q4_K table, others come expanded from the CPU.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer E { uint e[]; };        // GGUF Q4_K (36 dwords per 256 weights) or Q5_K rows (44)
+layout(binding = 1, std430) readonly buffer T { uint tok[]; };
+layout(binding = 2, std430) readonly buffer C { float c[]; };       // [slot][n]
+layout(binding = 3, std430) writeonly buffer H { float h[]; };      // [row][n]
+layout(push_constant) uniform P { uint n, nsub, src; } p;            // src = first element of tok, also CPU slot
+uint by(uint w, uint i) { return (e[w + i / 4] >> (8 * (i & 3))) & 255u; }
+void main() {
+    const uint t = gl_WorkGroupID.y, b = gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex; if (b * 32 >= p.n) return;   // one block of 32 per lane
+    const uint id = tok[p.src + t], o = t * p.n + b * 32;
+    if (id >= p.nsub) { [[unroll]] for (uint i = 0; i < 32; i++) h[o + i] = c[(p.src + t) * p.n + b * 32 + i]; return; }
+#if defined(BF)                                        // BF16: the upper half of a float
+    [[unroll]] for (uint i = 0; i < 32; i++) { const uint z = id * p.n + b * 32 + i; h[o + i] = uintBitsToFloat(((e[z >> 1] >> (16 * (z & 1))) & 0xffffu) << 16); }
+#elif defined(Q2)                                              // 21 dwords per 256 weights: 16 scale + min bytes, 64 bytes of codes in 4 planes, d, dmin
+    const uint w = (id * (p.n / 256) + b / 8) * 21, j = b & 7; const vec2 d = unpackHalf2x16(e[w + 20]);
+    [[unroll]] for (uint i = 0; i < 32; i++) { const uint s = by(w, 2 * j + i / 16); h[o + i] = d.x * float(s & 15u) * float((by(w + 4 + (j / 4) * 8, i) >> (2 * (j & 3))) & 3u) - d.y * float(s >> 4); }
+#else
+#ifdef Q5
+    const uint BW = 44, QO = 12;
+#else
+    const uint BW = 36, QO = 4;
+#endif
+    const uint w = (id * (p.n / 256) + b / 8) * BW, j = b & 7; const vec2 d = unpackHalf2x16(e[w]);
+    const uint s = j < 4 ? by(w + 1, j) & 63 : (by(w + 1, j + 4) & 15) | ((by(w + 1, j - 4) & 0xc0) >> 2), m = j < 4 ? by(w + 1, j + 4) & 63 : (by(w + 1, j + 4) >> 4) | ((by(w + 1, j) & 0xc0) >> 2);
+    [[unroll]] for (uint i = 0; i < 32; i++) h[o + i] = d.x * float(s) * float(((by(w + QO + (j / 2) * 8, i) >> (4 * (j & 1))) & 15)
+#ifdef Q5
+        | ((by(w + 4, i) >> j) & 1) << 4
+#endif
+        ) - d.y * float(m);
+#endif
+}

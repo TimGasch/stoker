@@ -1,0 +1,49 @@
+//! mv_k8_c1 -DC=1 -DU=4
+//! mv_k8_c2 -DC=2 -DU=1
+//! mv_k8_c3 -DC=3 -DU=1
+//! mv_k8_c4 -DC=4 -DU=1
+//! mv_k8_c6 -DC=6 -DU=1
+//! mv_k8_c8 -DC=8 -DU=1
+// Do not use U = 2 for two columns: driver 26.12.1 generates wrong code for it (JOURNAL E-017); tests/test_kernels.cpp checks every width.
+// Y = W * X for a K8T64 matrix (Q8_0 repacked, see src/tile.hpp) and C activation columns; same scheme as mv_k4.comp.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(constant_id = 0) const uint SPLIT = 8;
+layout(local_size_x_id = 1) in;                      // = 64 * SPLIT
+layout(binding = 0, std430) readonly buffer W { uvec4 w[]; };
+struct XB { uvec4 hi[2]; uvec4 lo[2]; };
+layout(binding = 1, std430) readonly buffer X { XB xb[]; };
+layout(binding = 2, std430) readonly buffer S { vec2 xs[]; };     // [col][block of 32]: scale, sum
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows, sb, xstride, ystride; } p;
+shared float acc[C][64 * SPLIT];
+const uint LINES = 17u * 64u;                  // uvec4 per tile and super-block
+// dot of 16 weights (4 groups of 4) with their activations
+int dot4(uvec4 q, uvec4 x) { int a = 0; [[unroll]] for (int i = 0; i < 4; i++) a = dotPacked4x8AccSatEXT(int(q[i]), int(x[i]), a); return a; }
+void main() {
+    const uint row = gl_SubgroupInvocationID, part = gl_SubgroupID, tile = gl_WorkGroupID.x;
+    const uint b0 = part * p.sb / SPLIT, b1 = (part + 1) * p.sb / SPLIT;
+    float sum[C]; [[unroll]] for (int c = 0; c < C; c++) sum[c] = 0.0;
+    for (uint b = b0; b < b1; b++) {
+        const uint o = (tile * p.sb + b) * LINES + row;
+        const uvec4 h = w[o];
+        [[dont_unroll]] for (uint g = 0; g < 8; g += U) {
+            [[unroll]] for (uint i = 0; i < U; i++) {
+                const uint j = g + i; const uvec4 q0 = w[o + 64u + j * 128u], q1 = w[o + 128u + j * 128u]; const float d = unpackHalf2x16(h[j >> 1] >> (16u * (j & 1u))).x;
+                [[unroll]] for (int c = 0; c < C; c++) {
+                    const uint xi = uint(c) * p.xstride + b * 8u + j;
+                    const int a0 = dot4(q0, xb[xi].hi[0]) * 256 + dot4(q0, xb[xi].lo[0]), a1 = dot4(q1, xb[xi].hi[1]) * 256 + dot4(q1, xb[xi].lo[1]);
+                    sum[c] = fma(xs[xi].x * d, float(a0 + a1), sum[c]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (int c = 0; c < C; c++) acc[c][part * 64 + row] = sum[c];
+    barrier();
+    if (part == 0 && tile * 64 + row < p.rows) {
+        [[unroll]] for (int c = 0; c < C; c++) { float t = 0.0; [[unroll]] for (uint i = 0; i < SPLIT; i++) t += acc[c][i * 64 + row]; y[uint(c) * p.ystride + tile * 64 + row] = t; }
+    }
+}

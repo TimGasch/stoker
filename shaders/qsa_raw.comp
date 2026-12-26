@@ -1,0 +1,8 @@
+// Sparse attention index, part 1: raw index keys of the new tokens into a ring by position. One workgroup per token.
+#version 460
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer K { float k[]; };       // [T][128]
+layout(binding = 1, std430) writeonly buffer R { float r[]; };      // [ring][128]
+layout(binding = 2, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint ring; } p;
+void main() { const uint t = gl_WorkGroupID.x, i = gl_LocalInvocationIndex; r[(pos + t) % p.ring * 128 + i] = k[t * 128 + i]; }

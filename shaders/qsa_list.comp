@@ -1,0 +1,23 @@
+// Bitmaps -> ascending list of 512 blocks, one workgroup per token. Of the blocks equal to the threshold the lowest ones fill up the
+// budget: equal 32-bit scores do occur (about one per few thousand selections), and letting threads race for them made whole prompts
+// irreproducible (JOURNAL E-024).
+#version 460
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BUDGET = 512;
+layout(binding = 0, std430) buffer M { uint map[]; };
+layout(binding = 1, std430) writeonly buffer L { uint list[]; };    // [T][512]
+layout(binding = 2, std430) readonly buffer Z { uint st[]; };       // [T][2] threshold, how many equal ones are taken
+layout(push_constant) uniform P { uint words, t0, used; } p;         // used = words that can contain blocks
+shared uint c[257];
+void sums() { barrier(); if (gl_LocalInvocationIndex == 0) { c[0] = 0; for (uint i = 1; i < 257; i++) c[i] += c[i - 1]; } barrier(); }
+void main() {
+    const uint t = gl_WorkGroupID.y, l = gl_LocalInvocationIndex, per = (p.used + 255) / 256, o = t * 2 * p.words, q = o + p.words, a = l * per, e = min((l + 1) * per, p.used); uint s = 0;
+    for (uint i = a; i < e; i++) s += bitCount(map[q + i]);
+    c[l + 1] = s; sums(); uint k = c[l]; const uint rest = st[t * 2 + 1]; s = 0; barrier();
+    for (uint i = a; i < e; i++) {
+        uint w = map[o + i]; for (uint m = map[q + i]; m != 0 && k < rest; m &= m - 1, k++) w |= m & (~m + 1);
+        map[o + i] = w; s += bitCount(w);
+    }
+    c[l + 1] = s; sums(); k = c[l];
+    for (uint i = a; i < e; i++) for (uint m = map[o + i]; m != 0; m &= m - 1) { if (k < BUDGET) list[(p.t0 + t) * BUDGET + k] = i * 32 + findLSB(m); k++; }
+}

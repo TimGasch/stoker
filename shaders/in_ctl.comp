@@ -1,0 +1,46 @@
+//! in_ctl0 -DSTAGE=0
+//! in_ctl1 -DSTAGE=1
+//! in_ctlx -DSTAGE=2
+//! in_ctly -DSTAGE=3
+// Inkling, message from the previous pass: g = down . [rms(cur), rms(msg)]; cur = cur * (1 - tanh(forget . g)) + msg * tanh(gain . g).
+// Stage 0: x = 16 of the 64 rows, y = token. Stage 1: x = 256 values, y = token. Prefill: in_ctlx writes [rms(cur), rms(msg)] as half floats, mm_f16.comp
+// multiplies, in_ctly combines (gn and fg are then the products).
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#if STAGE == 2
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#endif
+#if STAGE == 0 || STAGE == 2
+layout(local_size_x = 64) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+layout(binding = 0, std430) readonly buffer C { float cur[]; };     // [T][2304]
+layout(binding = 1, std430) readonly buffer M { float msg[]; };
+layout(binding = 2, std430) readonly buffer D { float dn[]; };      // [64][4608]
+layout(binding = 3, std430) readonly buffer G { float gn[]; };      // [2304][64]
+layout(binding = 4, std430) readonly buffer F { float fg[]; };
+layout(binding = 5, std430) buffer Y { float g[]; };                // [T][64]
+#if STAGE == 2
+layout(binding = 6, std430) writeonly buffer O { float16_t r[]; };  // [T][4608]
+#else
+layout(binding = 6, std430) writeonly buffer O { float r[]; };      // [T][2304]
+#endif
+void main() {
+    const uint t = gl_WorkGroupID.y;
+#if STAGE == 0 || STAGE == 2
+    const uint l = gl_SubgroupInvocationID * 36, o = t * 2304 + l; float a = 0.0, b = 0.0; for (uint i = 0; i < 36; i++) { a += cur[o + i] * cur[o + i]; b += msg[o + i] * msg[o + i]; }
+    a = inversesqrt(subgroupAdd(a) / 2304.0 + 1e-6); b = inversesqrt(subgroupAdd(b) / 2304.0 + 1e-6);
+#if STAGE == 2
+    const uint q = t * 4608 + l; for (uint i = 0; i < 36; i++) { r[q + i] = float16_t(cur[o + i] * a); r[q + 2304 + i] = float16_t(msg[o + i] * b); }
+#else
+    for (uint k = 0; k < 16; k++) { const uint row = gl_WorkGroupID.x * 16 + k, z = row * 4608 + l; float s = 0.0; for (uint i = 0; i < 36; i++) s += dn[z + i] * cur[o + i] * a + dn[z + 2304 + i] * msg[o + i] * b; s = subgroupAdd(s); if (subgroupElect()) g[t * 64 + row] = s; }
+#endif
+#elif STAGE == 3
+    const uint i = gl_GlobalInvocationID.x; if (i >= 2304) return; const uint e = t * 2304 + i; const float c = cur[e]; r[e] = c - tanh(fg[e]) * c + tanh(gn[e]) * msg[e];
+#else
+    const uint i = gl_GlobalInvocationID.x; if (i >= 2304) return; float a = 0.0, b = 0.0; for (uint k = 0; k < 64; k++) { const float v = g[t * 64 + k]; a += gn[i * 64 + k] * v; b += fg[i * 64 + k] * v; }
+    const float c = cur[t * 2304 + i]; r[t * 2304 + i] = c - tanh(b) * c + tanh(a) * msg[t * 2304 + i];
+#endif
+}

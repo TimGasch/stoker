@@ -1,0 +1,40 @@
+//! hc_up_fn -DFN
+// Second half of a hyper-connection in one stage, like hc_up.comp, for an 8-bit matrix with 10240 rows and 320 columns (Qwen3.8 Flash Next):
+// a = silu(lo / 4), gate = up * a, output = mean over the 4 streams of xn * sigmoid(gate) -> f32 and matrix input. Any number of tokens.
+// Per tile of 64 rows: 20 lines of 64 uvec4 with the signed codes in natural order, then 5 dwords per row with ten half float scales (up8_pack in src/tile.cpp).
+// x = 64 output values, y = token. Lane = output value; its rows in the four streams lie in the tiles x, x + 40, x + 80, x + 120.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#include "dims.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer WB { uvec4 w[]; };
+layout(binding = 1, std430) readonly buffer L { float lo[]; };      // [T][stride]
+layout(binding = 2, std430) readonly buffer N { float xn[]; };      // [T][4][DN]
+layout(binding = 3, std430) writeonly buffer F { float f[]; };      // [T][DN]
+layout(binding = 4, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 5, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint stride; } p;
+#include "fx.glsl"
+const uint BL = 10u, LINES = BL * 128u + BL * 8u;   // blocks of 32 columns; uvec4 per tile
+shared vec4 act[BL * 8]; shared float res[64];
+vec4 sbytes(uint v) { return vec4(ivec4(int(v) << 24, int(v) << 16, int(v) << 8, int(v)) >> 24); }
+void main() {
+    const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationIndex;
+    for (uint i = l; i < BL * 8; i += 64) { const uint o = t * p.stride + i * 4; const vec4 a = 0.25 * vec4(lo[o], lo[o + 1], lo[o + 2], lo[o + 3]); act[i] = a / (1.0 + exp(-a)); }
+    barrier();
+    vec4 sum = vec4(0);
+    [[dont_unroll]] for (uint j = 0; j < BL; j++) {
+        vec4 a[8]; [[unroll]] for (uint i = 0; i < 8; i++) a[i] = act[j * 8 + i];
+        [[unroll]] for (uint s = 0; s < 4; s++) {
+            const uint o = (s * (DN / 64) + g) * LINES, d = l * (BL / 2) + (j >> 1); const uvec4 q0 = w[o + j * 128u + l], q1 = w[o + j * 128u + 64u + l]; float v = 0.0;
+            [[unroll]] for (uint k = 0; k < 4; k++) v += dot(sbytes(q0[k]), a[k]) + dot(sbytes(q1[k]), a[4 + k]);
+            sum[s] += v * unpackHalf2x16(w[o + BL * 128u + (d >> 2)][d & 3u] >> (16u * (j & 1u))).x;
+        }
+    }
+    float r = 0.0; [[unroll]] for (uint s = 0; s < 4; s++) r += xn[(t * 4 + s) * DN + g * 64 + l] / (1.0 + exp(-sum[s]));
+    r *= 0.25; res[l] = r; f[t * DN + g * 64 + l] = r;
+    barrier();
+    if (l < 2) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[l * 32 + i]; put_block((t * DN + g * 64) / 32 + l, v); }
+}

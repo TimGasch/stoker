@@ -1,0 +1,23 @@
+// Gated delta net, part 3: RMS norm per head of 128, times weights, times silu(z) -> fixed point. x = head, y = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 4) in;
+layout(binding = 0, std430) readonly buffer I { float a[]; };
+layout(binding = 1, std430) readonly buffer Z { float z[]; };
+layout(binding = 2, std430) readonly buffer N { float w[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+layout(constant_id = 0) const uint SIG = 0;          // gate function: 0 silu (Qwen 3.5), 1 sigmoid (Qwen 4)
+layout(push_constant) uniform P { uint nv; float eps; uint zs, zo; } p;   // z: values per token, first value
+shared float part[4];
+#include "fx.glsl"
+void main() {
+    const uint b = gl_LocalInvocationIndex, o = (gl_WorkGroupID.y * p.nv + gl_WorkGroupID.x) * 128 + b * 32; float v[32], s = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = a[o + i]; s += v[i] * v[i]; }
+    part[b] = s; barrier();
+    s = inversesqrt((part[0] + part[1] + part[2] + part[3]) / 128.0 + p.eps);
+    [[unroll]] for (uint i = 0; i < 32; i++) { const float g = z[gl_WorkGroupID.y * p.zs + p.zo + gl_WorkGroupID.x * 128 + b * 32 + i]; v[i] *= s * w[b * 32 + i] * (SIG != 0 ? 1.0 : g) / (1.0 + exp(-g)); }
+    put_block(o / 32, v);
+}

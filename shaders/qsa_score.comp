@@ -1,0 +1,23 @@
+// Block scores: sum over 4 index heads of max(0, q.k) / sqrt(128). x = group of 64 blocks, y = token.
+// Blocks that score exactly 0 (all heads negative) are ordered by recency through a value far below any real score; else thread timing would choose.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][4][128]
+layout(binding = 1, std430) readonly buffer K { float16_t pk[]; };
+layout(binding = 2, std430) writeonly buffer S { float sc[]; };     // [T][blocks]
+layout(binding = 3, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint blocks, t0; } p;                  // capacity = stride of sc
+void main() {
+    const uint t = gl_WorkGroupID.y, n = (pos + p.t0 + t + 1) / 4, l = gl_SubgroupInvocationID, o = (p.t0 + t) * 512; vec4 h0, h1;
+    [[unroll]] for (int i = 0; i < 4; i++) { h0[i] = q[o + uint(i) * 128 + l]; h1[i] = q[o + uint(i) * 128 + 64 + l]; }
+    float r = 0.0;
+    for (uint j = 0; j < 64; j++) {
+        const uint b = gl_WorkGroupID.x * 64 + j; if (b >= n) break;
+        const vec4 s = subgroupAdd(h0 * float(pk[b * 128 + l]) + h1 * float(pk[b * 128 + 64 + l])); const float v = dot(max(s, vec4(0)), vec4(0.08838834764831845));
+        if (j == l) r = v;
+    }
+    const uint b = gl_WorkGroupID.x * 64 + l; if (b < n) sc[t * p.blocks + b] = r > 0.0 ? r : 1e-30 * float(b + 1);
+}

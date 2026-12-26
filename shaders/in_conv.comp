@@ -1,0 +1,29 @@
+// Inkling, causal convolution of length 4 with residual: (x + sum w x + dynamic taps x) / sqrt(5 or 9). MODE 0: -> stream (added if add != 0), 1: keys, length of a
+// head limited, -> cache, 2: values, RMS norm per head, -> cache. The last three inputs become the state of the next pass. x = 128 channels, y = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint DYN = 0;
+layout(binding = 0, std430) readonly buffer X { float x[]; };       // [T][n]
+layout(binding = 1, std430) readonly buffer C { float so[]; };      // [3][6656], oldest first
+layout(binding = 2, std430) writeonly buffer E { float sn[]; };
+layout(binding = 3, std430) readonly buffer W { float w[]; };       // [n][4], oldest first
+layout(binding = 4, std430) readonly buffer D { float d[]; };       // [T][ds]: [head][lag], newest first
+layout(binding = 5, std430) buffer H { float h[]; };
+layout(binding = 6, std430) writeonly buffer K { float16_t kc[]; }; // [head][cell][128]
+layout(binding = 7, std430) readonly buffer U { uint pos; };
+layout(push_constant) uniform P { uint first, n, T, add, ring, ds; float lim; } p;
+float in_(int t, uint c) { return t >= 0 ? x[uint(t) * p.n + c] : so[uint(t + 3) * 6656 + p.first + c]; }
+void main() {
+    const uint hd = gl_WorkGroupID.x, l = gl_SubgroupInvocationID; const int t = int(gl_WorkGroupID.y); vec2 r;
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        const uint c = hd * 128 + i * 64 + l; const float a = in_(t - 3, c), b = in_(t - 2, c), e = in_(t - 1, c), z = in_(t, c); float s = z + a * w[c * 4] + b * w[c * 4 + 1] + e * w[c * 4 + 2] + z * w[c * 4 + 3];
+        if (DYN != 0) { const uint q = uint(t) * p.ds + hd * 4; s += z * d[q] + e * d[q + 1] + b * d[q + 2] + a * d[q + 3]; } r[i] = s * (DYN != 0 ? 1.0 / 3.0 : 0.4472135954999579);
+        const int k = t - int(p.T) + 3; if (k >= 0) sn[uint(k) * 6656 + p.first + c] = z; if (t == 0) for (uint y = 0; y + p.T < 3; y++) sn[y * 6656 + p.first + c] = so[(y + p.T) * 6656 + p.first + c];
+    }
+    if (MODE == 0) { [[unroll]] for (uint i = 0; i < 2; i++) { const uint o = uint(t) * p.n + hd * 128 + i * 64 + l; h[o] = r[i] + (p.add != 0 ? h[o] : 0.0); } return; }
+    const float s = subgroupAdd(dot(r, r)); r *= MODE == 1 ? p.lim / max(sqrt(s), p.lim) : inversesqrt(s / 128.0 + 1e-6); const uint o = (hd * p.ring + (pos + uint(t)) % p.ring) * 128 + l; kc[o] = float16_t(r.x); kc[o + 64] = float16_t(r.y);
+}

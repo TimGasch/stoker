@@ -1,0 +1,20 @@
+// Weighted sum of the 10 expert results in latent space (768), RMS norm times weights -> matrix input. x = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer D { float d[]; };       // [T][10][768]
+layout(binding = 1, std430) readonly buffer W { float wt[]; };
+layout(binding = 2, std430) readonly buffer N { float n[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { float eps; } p;
+#include "fx.glsl"
+shared float res[768];
+void main() {
+    const uint t = gl_WorkGroupID.x, l = gl_SubgroupInvocationID; float v[12], s = 0.0;
+    [[unroll]] for (uint i = 0; i < 12; i++) { v[i] = 0.0; [[unroll]] for (uint e = 0; e < 10; e++) v[i] += wt[t * 10 + e] * d[(t * 10 + e) * 768 + i * 64 + l]; s += v[i] * v[i]; }
+    s = inversesqrt(subgroupAdd(s) / 768.0 + p.eps); [[unroll]] for (uint i = 0; i < 12; i++) res[i * 64 + l] = v[i] * s * n[i * 64 + l];
+    barrier(); if (l < 24) { float b[32]; [[unroll]] for (uint i = 0; i < 32; i++) b[i] = res[l * 32 + i]; put_block(t * 24 + l, b); }
+}

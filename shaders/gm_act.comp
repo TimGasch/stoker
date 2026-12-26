@@ -1,0 +1,14 @@
+// Experts of Gemma 4: gelu(gate) * up, 704 values and zeros up to 768 -> matrix input of the down projection. x = instance. Input rows: 704 gate, 704 up.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 24) in;
+layout(binding = 0, std430) readonly buffer Y { float y[]; };       // [inst][1408]
+layout(binding = 1, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 2, std430) writeonly buffer S { vec2 xs[]; };
+#include "fx.glsl"
+void main() {
+    const uint n = gl_WorkGroupID.x, b = gl_LocalInvocationIndex; float v[32];
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = 0.0; if (b < 22) { const float a = y[n * 1408 + b * 32 + i]; v[i] = 0.5 * a * (1.0 + tanh(clamp(0.79788456080286535 * a * (1.0 + 0.044715 * a * a), -20.0, 20.0))) * y[n * 1408 + 704 + b * 32 + i]; } }
+    put_block(n * 24 + b, v);
+}

@@ -1,0 +1,19 @@
+// NemoChonk recurrent layer, part 3: out * silu(gate), RMS norm per head of 64 times weights -> matrix input. x = head, y = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer O { float o[]; };       // [T][24][64]
+layout(binding = 1, std430) readonly buffer G { float g[]; };       // [T][gs]
+layout(binding = 2, std430) readonly buffer N { float n[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { uint gs; float eps; } p;
+#include "fx.glsl"
+shared float res[64];
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, c = hd * 64 + l; const float a = g[t * p.gs + c]; float v = o[t * 1536 + c] * a / (1.0 + exp(-a));
+    v *= inversesqrt(subgroupAdd(v * v) / 64.0 + p.eps) * n[c]; res[l] = v; barrier();
+    if (l < 2) { float b[32]; [[unroll]] for (uint i = 0; i < 32; i++) b[i] = res[l * 32 + i]; put_block((t * 24 + hd) * 2 + l, b); }
+}

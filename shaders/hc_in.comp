@@ -1,0 +1,25 @@
+// Input of the Qwen 4 draft block: for each of the 4 streams [RMS norm of the token embedding * we | hidden state normalised over all
+// 8192 values * wh, stream part] -> matrix input with 4 columns of 4096 per token. x = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer E { float em[]; };      // [T][2048]
+layout(binding = 1, std430) readonly buffer H { float h[]; };       // [T][8192]
+layout(binding = 2, std430) readonly buffer WE { float we[]; };
+layout(binding = 3, std430) readonly buffer WH { float wh[]; };
+layout(binding = 4, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 5, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { float eps; } p;
+shared vec2 part[8];
+#include "fx.glsl"
+void main() {
+    const uint t = gl_WorkGroupID.x, l = gl_LocalInvocationIndex; float a[32], b[32]; vec2 s = vec2(0);
+    [[unroll]] for (uint i = 0; i < 32; i++) { a[i] = h[t * 8192 + l * 32 + i]; s.x += a[i] * a[i]; b[i] = em[t * 2048 + (l & 63u) * 32 + i]; if (l < 64) s.y += b[i] * b[i]; }
+    s = subgroupAdd(s); if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier(); s = vec2(0); for (uint i = 0; i < gl_NumSubgroups; i++) s += part[i];
+    s = inversesqrt(s / vec2(8192.0, 2048.0) + p.eps); const uint o = (t * 4 + (l >> 6)) * 128 + (l & 63u);
+    [[unroll]] for (uint i = 0; i < 32; i++) { a[i] *= s.x * wh[l * 32 + i]; b[i] *= s.y * we[(l & 63u) * 32 + i]; }
+    put_block(o, b); put_block(o + 64, a);
+}

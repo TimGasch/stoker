@@ -1,0 +1,145 @@
+//! am2_prep_ink -DSTAGE=0 -DHD=128 -DINK
+//! am2_score_ink -DSTAGE=1 -DHD=128
+//! am2_soft_ink -DSTAGE=2 -DHD=128 -DINK
+//! am2_value_ink -DSTAGE=3 -DHD=128
+//! am2_out_ink -DSTAGE=4 -DHD=128 -DINK
+//! am2_prep_gem -DSTAGE=0 -DHD=512
+//! am2_score_gem -DSTAGE=1 -DHD=512
+//! am2_soft_gem -DSTAGE=2 -DHD=512
+//! am2_value_gem -DSTAGE=3 -DHD=512
+//! am2_out_gem -DSTAGE=4 -DHD=512
+// Attention over the whole text for prefill on the matrix cores, for key/value heads of other widths than 256; the scheme is that of attn_mm.comp, see there.
+// Rows = tokens * query heads that share a key/value head, R per key/value head (a multiple of 128). INK (Inkling): scores get r . bias[distance], the softmax
+// starts with a "sink" of value 0, results pass a sigmoid gate. Without INK (Gemma 4): no scale factor, no gate.
+//   0 prep x = query head, y = token | 1 score x = 256 positions, y = 128 rows, z = kv head | 2 soft x = row, y = kv head | 3 value x = 256 columns, y = 64 rows, z = kv head
+//   4 out x = query head, y = token
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+const uint SL = 1024, LN = HD / 8;                                  // positions per slice, uvec4 (8 half floats) per row
+layout(push_constant) uniform P_ { uint heads, share, ctx, T, R, s0, first; } p;
+#if STAGE == 0
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][heads][HD]
+layout(binding = 1, std430) writeonly buffer F { float16_t qf[]; }; // [kv head][R][HD]
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, o = ((hd / p.share) * p.R + t * p.share + hd % p.share) * HD;
+#ifdef INK
+    const float f = 0.08838834764831845;
+#else
+    const float f = 1.0;
+#endif
+    for (uint c = gl_LocalInvocationIndex; c < HD; c += 64) qf[o + c] = float16_t(t < p.T ? q[(t * p.heads + hd) * HD + c] * f : 0.0);
+}
+#elif STAGE == 1 || STAGE == 3
+#if STAGE == 1
+const uint ROWS = 128, INNER = HD;
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer F { uvec4 fa[]; };      // queries [kv head][R][HD]
+layout(binding = 1, std430) readonly buffer K { uvec4 fb[]; };      // keys [kv head][pos][HD]
+layout(binding = 2, std430) writeonly buffer S { float s[]; };      // [kv head][R][SL]
+#else
+const uint ROWS = 64, INNER = SL;
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer PB { uvec4 fa[]; };     // [kv head][R][SL]
+layout(binding = 1, std430) readonly buffer V { uvec4 fb[]; };
+layout(binding = 2, std430) readonly buffer M { vec4 st[]; };
+layout(binding = 3, std430) buffer O { float o[]; };                // [kv head][R][HD]
+shared float tmp[1024];
+#endif
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared uvec4 la[ROWS * 4], lb[1024];
+void main() {
+    const uint kh = gl_WorkGroupID.z, r0 = gl_WorkGroupID.y * ROWS, sr = gl_SubgroupID / 4 * 64, sc = gl_SubgroupID % 4 * 64, n = gl_LocalInvocationIndex, c0 = gl_WorkGroupID.x * 256;
+#if STAGE == 1
+    const uint ao = (kh * p.R + r0) * LN, bo = (kh * p.ctx + p.s0 + c0) * LN, as = LN;
+#else
+    const uint ao = (kh * p.R + r0) * (SL / 8), bo = (kh * p.ctx + p.s0) * LN + c0 / 8, as = SL / 8, w = min(32u, LN);   // w: uvec4 of a row that this workgroup covers
+#endif
+    ACC c[16]; [[unroll]] for (uint i = 0; i < 16; i++) c[i] = ACC(0.0);
+    [[dont_unroll]] for (uint k = 0; k < INNER; k += 32) {
+        barrier();
+        [[unroll]] for (uint i = 0; i < ROWS * 4 / gl_WorkGroupSize.x; i++) { const uint e = i * gl_WorkGroupSize.x + n; la[e] = fa[ao + (e >> 2) * as + k / 8 + (e & 3u)]; }
+#if STAGE == 1
+        [[unroll]] for (uint i = 0; i < 1024 / gl_WorkGroupSize.x; i++) { const uint e = i * gl_WorkGroupSize.x + n; lb[e] = fb[bo + (e >> 2) * LN + k / 8 + (e & 3u)]; }
+#else
+        [[unroll]] for (uint i = 0; i < 1024 / gl_WorkGroupSize.x; i++) { const uint e = i * gl_WorkGroupSize.x + n; lb[e] = (e & 31u) < w ? fb[bo + (k + (e >> 5)) * LN + (e & 31u)] : uvec4(0); }
+#endif
+        barrier();
+        [[unroll]] for (uint h = 0; h < 2; h++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[4]; coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                coopMatLoad(a[i], la, (sr + i * 16) * 4 + h * 2, 4u, gl_CooperativeMatrixLayoutRowMajor);
+#if STAGE == 1
+                coopMatLoad(b[i], lb, (sc + i * 16) * 4 + h * 2, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+                coopMatLoad(b[i], lb, h * 16 * 32 + (sc + i * 16) / 8, 32u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            }
+            [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) c[i * 4 + j] = coopMatMulAdd(a[i], b[j], c[i * 4 + j]);
+        }
+    }
+#if STAGE == 1
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) coopMatStore(c[i * 4 + j], s, (kh * p.R + r0 + sr + i * 16) * SL + c0 + sc + j * 16, SL, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    const uint l = gl_SubgroupInvocationID;
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) {
+        const uint q = i * 4 + j, col = c0 + sc + j * 16, x = (kh * p.R + r0 + sr + i * 16) * HD + col; barrier(); coopMatStore(c[q], tmp, gl_SubgroupID * 256, 16u, gl_CooperativeMatrixLayoutRowMajor); barrier();
+        if (col < HD) [[unroll]] for (uint e = 0; e < 8; e++) { const uint m = e * 32 + l, y = x + (m >> 4) * HD + (m & 15u); const float v = tmp[gl_SubgroupID * 256 + m]; o[y] = p.first != 0 ? v : o[y] * st[kh * p.R + r0 + sr + i * 16 + (m >> 4)].z + v; }
+    }
+#endif
+}
+#elif STAGE == 2
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer S { float s[]; };
+layout(binding = 1, std430) writeonly buffer PB { float16_t pr[]; };// [kv head][R][SL]
+layout(binding = 2, std430) buffer M { vec4 st[]; };                // [kv head][R]: maximum, sum, factor for the old sums
+layout(binding = 3, std430) readonly buffer U { uint pos0; };
+#ifdef INK
+layout(binding = 4, std430) readonly buffer RV { float rv[]; };     // [T][heads][16]
+layout(binding = 5, std430) readonly buffer RB { float rb[]; };     // [1024][16]
+layout(binding = 6, std430) readonly buffer SK { float sink[]; };   // [T][heads]
+#endif
+void main() {
+    const uint r = gl_WorkGroupID.y * p.R + gl_WorkGroupID.x, l = gl_SubgroupInvocationID, t = gl_WorkGroupID.x / p.share, last = t < p.T ? pos0 + t + 1 : 0;
+#ifdef INK
+    const uint hd = gl_WorkGroupID.y * p.share + gl_WorkGroupID.x % p.share; float q[16]; [[unroll]] for (uint i = 0; i < 16; i++) q[i] = t < p.T ? rv[(t * p.heads + hd) * 16 + i] : 0.0; const float ms = t < p.T ? sink[t * p.heads + hd] : 0.0, zs = 1.0;
+#else
+    const float ms = -1e30, zs = 0.0;
+#endif
+    float v[SL / 64], m = -1e30;
+    [[unroll]] for (uint i = 0; i < SL / 64; i++) {
+        const uint c = i * 64 + l; const bool on = p.s0 + c < last; v[i] = on ? s[r * SL + c] : -1e30;
+#ifdef INK
+        if (on) { const uint d = last - 1 - p.s0 - c; if (d < 1024) { float b = 0.0; [[unroll]] for (uint k = 0; k < 16; k++) b += q[k] * rb[d * 16 + k]; v[i] += b; } }
+#endif
+        m = max(m, v[i]);
+    }
+    const float mo = p.s0 == 0 ? ms : st[r].x, zo = p.s0 == 0 ? zs : st[r].y; m = max(mo, subgroupMax(m)); const float f = m < -1e29 ? 1.0 : exp(mo - m);
+    float z = 0.0; [[unroll]] for (uint i = 0; i < SL / 64; i++) { const float e = v[i] < -1e29 ? 0.0 : exp(v[i] - m); z += e; pr[r * SL + i * 64 + l] = float16_t(e); }
+    z = subgroupAdd(z); if (l == 0) st[r] = vec4(m, zo * f + z, f, 0);
+}
+#else
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer O { float o[]; };
+layout(binding = 1, std430) readonly buffer M { vec4 st[]; };
+layout(binding = 2, std430) readonly buffer G { float g[]; };       // INK: [T][heads][HD]
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer XS { vec2 xs[]; };
+#include "fx.glsl"
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = gl_LocalInvocationIndex, r = (hd / p.share) * p.R + t * p.share + hd % p.share; if (b >= HD / 32) return; const float n = 1.0 / st[r].y; float v[32];
+    [[unroll]] for (uint i = 0; i < 32; i++) {
+        v[i] = o[r * HD + b * 32 + i] * n;
+#ifdef INK
+        v[i] /= 1.0 + exp(-g[(t * p.heads + hd) * HD + b * 32 + i]);
+#endif
+    }
+    put_block((t * p.heads + hd) * (HD / 32) + b, v);
+}
+#endif

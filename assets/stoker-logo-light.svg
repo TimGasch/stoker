@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="96 32 1080 448" role="img" aria-label="Stoker">
+  <defs>
+    <clipPath id="la"><path d="M0 0H512V232L0 268Z"/></clipPath>
+    <clipPath id="lb"><path d="M0 288L512 252V332L0 368Z"/></clipPath>
+    <clipPath id="lc"><path d="M0 388L512 352V512H0Z"/></clipPath>
+    <clipPath id="k"><path d="M338 79H460V201H338Z"/></clipPath>
+  </defs>
+  <path clip-path="url(#la)" fill="#FFC24B" d="M268 60C274 146 380 196 380 316C380 398 324 452 256 452C188 452 132 398 132 318C132 262 164 224 192 184C200 220 214 240 236 248C230 180 234 112 268 60Z"/>
+  <path clip-path="url(#lb)" fill="#FF7A1F" d="M268 60C274 146 380 196 380 316C380 398 324 452 256 452C188 452 132 398 132 318C132 262 164 224 192 184C200 220 214 240 236 248C230 180 234 112 268 60Z"/>
+  <path clip-path="url(#lc)" fill="#C9361B" d="M268 60C274 146 380 196 380 316C380 398 324 452 256 452C188 452 132 398 132 318C132 262 164 224 192 184C200 220 214 240 236 248C230 180 234 112 268 60Z"/>
+  <g transform="translate(466 126)" fill="none" stroke="#17120F" stroke-width="28">
+    <path d="M78 109C70 98 58 93 44 93C24 93 12 103 12 117C12 132 26 136 45 140C66 144 80 149 80 164C80 179 65 187 45 187C29 187 16 181 8 169"/>
+    <path d="M142 50V156Q142 187 172 187H184M110 93H184"/>
+    <circle cx="260" cy="140" r="47"/>
+    <path d="M352 30V201"/><path clip-path="url(#k)" d="M436 64L352 146M376 122L438 220"/>
+    <path d="M468 140H562A47 47 0 1 0 549 173"/>
+    <path d="M612 79V201M612 146C612 112 632 93 666 93"/>
+  </g>
+</svg>

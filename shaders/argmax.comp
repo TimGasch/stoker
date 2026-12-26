@@ -1,0 +1,18 @@
+// Index of the largest of n values per row; the lowest index wins ties. PASS 0: chunks of 4096 -> (value, index). PASS 1: merge.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint PASS = 0;
+layout(binding = 0, std430) readonly buffer L { float v[]; };       // [row][n]
+layout(binding = 1, std430) buffer M { uvec2 m[]; };                // [row][64] value bits, index
+layout(binding = 2, std430) writeonly buffer T { uint tok[]; };
+layout(push_constant) uniform P { uint n, dst; } p;                  // dst = first element of tok
+void main() {
+    const uint l = gl_SubgroupInvocationID, row = gl_WorkGroupID.y; float b = -1e38; uint i = 0xffffffffu;
+    if (PASS == 0) {
+        [[unroll]] for (uint k = 0; k < 64; k++) { const uint j = gl_WorkGroupID.x * 4096 + k * 64 + l; if (j < p.n) { const float x = v[row * p.n + j]; if (x > b) { b = x; i = j; } } }
+    } else if (l < (p.n + 4095) / 4096) { const uvec2 e = m[row * 64 + l]; b = uintBitsToFloat(e.x); i = e.y; }
+    const float g = subgroupMax(b); const uint r = subgroupMin(b == g ? i : 0xffffffffu);
+    if (subgroupElect()) { if (PASS == 0) m[row * 64 + gl_WorkGroupID.x] = uvec2(floatBitsToUint(g), r); else tok[p.dst + row] = r; }
+}

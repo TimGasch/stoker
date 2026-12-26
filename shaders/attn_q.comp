@@ -1,0 +1,140 @@
+//! attn_q4 -DSH=4
+//! attn_q6 -DSH=6
+//! attn_q6q -DSH=6 -DKV4
+//! attn_p6 -DSH=6 -DSTAGE1
+//! attn_p6q -DSH=6 -DSTAGE1 -DKV4
+//! attn_x8 -DSH=8
+//! attn_x8q -DSH=8 -DKV4
+//! attn_p8 -DSH=8 -DSTAGE1
+//! attn_p8q -DSH=8 -DSTAGE1 -DKV4
+//! attn_q8 -DSH=8 -DSEL
+//! attn_q12 -DSH=12 -DSEL
+//! attn_q12q -DSH=12 -DSEL -DKV4
+//! attn_q8q -DSH=8 -DSEL -DKV4
+//! attn_nc -DSH=8 -DSEL -DNC
+//! attn_ncq -DSH=8 -DSEL -DNC -DKV4
+//! attn_p4 -DSH=4 -DSTAGE1
+//! attn_q4q -DSH=4 -DKV4
+//! attn_p4q -DSH=4 -DSTAGE1 -DKV4
+// Attention of the SH query heads that share one key/value head, online softmax, then sigmoid gate -> matrix input. Keys and values are
+// read once for all SH heads. PARTS subgroups each take a slice of the positions. x = key/value head, y = token.
+// STAGE1: for few tokens and long caches; z = slice of the positions, partial sums go to a buffer that attn_merge.comp combines.
+// NC (NemoChonk): all query heads share one key/value head, the list holds single positions, no gate.
+// SEL: beyond `budget` blocks only the listed blocks of 4 positions plus the open block at the end (sparse attention).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define PARTS 8
+#define GRP 8
+layout(local_size_x = 512) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][heads][256]
+layout(binding = 1, std430) readonly buffer KC { f16vec4 kc[]; };   // [kv head][pos][64]
+layout(binding = 2, std430) readonly buffer VC { f16vec4 vc[]; };
+#ifdef KV4
+layout(binding = 1, std430) readonly buffer KQ { uint kq[]; };      // 4-bit cache, see kvq.glsl
+layout(binding = 2, std430) readonly buffer VQ { uint vq[]; };
+#endif
+layout(binding = 3, std430) readonly buffer G { float g[]; };       // [T][heads][512], gate in the upper half
+layout(binding = 4, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 5, std430) writeonly buffer S { vec2 xs[]; };
+layout(binding = 6, std430) readonly buffer U { uint pos0; };
+layout(binding = 7, std430) readonly buffer L { uint list[]; };     // [T][512], SEL only
+#ifdef STAGE1
+layout(binding = 8, std430) writeonly buffer PB { vec4 pb[]; };     // [t][kv head][part][SH][65]: 64 x partial sum, then (max, sum)
+#endif
+layout(push_constant) uniform P { uint heads, share, ctx; int off; uint budget; } p;   // STAGE1: budget = slices
+shared vec4 av[PARTS][64]; shared vec2 ms[PARTS]; shared float res[256];
+#include "fx.glsl"
+#ifdef KV4
+#include "kvq.glsl"
+shared uint lut[256];                                 // two codes -> two half floats
+float level(uint c) { return c < 8 ? -LV[7u - c] : LV[c - 8u]; }
+vec4 take(uint w, uint sc, uint l) { const uint c = (w >> (16u * (l & 1u))) & 0xffffu; return vec4(unpackHalf2x16(lut[c & 255u]), unpackHalf2x16(lut[c >> 8])) * unpackHalf2x16(sc)[(l >> 4) & 1u]; }
+#endif
+#ifdef NC
+#define KVH 0u
+#else
+#define KVH gl_WorkGroupID.x
+#endif
+void main() {
+#ifdef KV4
+    if (gl_LocalInvocationIndex < 256) lut[gl_LocalInvocationIndex] = packHalf2x16(vec2(level(gl_LocalInvocationIndex & 15u), level(gl_LocalInvocationIndex >> 4)));
+    barrier();
+#endif
+    const uint kh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, part = gl_SubgroupID, last = pos0 + p.off + t + 1, co = KVH * p.ctx * 64 + l;
+#ifdef SEL
+#ifdef NC
+    const uint full = last; const bool sel = full > p.budget; const uint n = min(last, p.budget);
+#else
+    const uint full = last / 4, rest = last - full * 4; const bool sel = full > p.budget; const uint n = sel ? p.budget * 4 + rest : last;
+#endif
+#else
+    const uint n = last;
+#endif
+    const uint S4 = (SH + 3) / 4; vec4 qq[4 * S4], a[4 * S4], m[S4], z[S4];   // heads in groups of 4, the last group filled up with zeros; m = running maximum, z = running sum per head
+    [[unroll]] for (uint h = 0; h < SH; h++) { const uint o = (t * p.heads + kh * SH + h) * 256 + l * 4; qq[h] = vec4(q[o], q[o + 1], q[o + 2], q[o + 3]) * 0.0625; a[h] = vec4(0); }
+    [[unroll]] for (uint h = SH; h < 4 * S4; h++) { qq[h] = vec4(0); a[h] = vec4(0); }
+    [[unroll]] for (uint h = 0; h < S4; h++) { m[h] = vec4(-1e30); z[h] = vec4(0); }
+    // GRP positions at a time: their loads overlap, so the loop does not wait for memory at every single position
+#ifdef STAGE1
+    const uint pa = gl_WorkGroupID.z * PARTS + part, np = p.budget * PARTS;
+#else
+    const uint pa = part, np = PARTS;
+#endif
+    const uint end = uint(uint64_t(pa + 1) * n / np);
+    for (uint i = uint(uint64_t(pa) * n / np); i < end; i += GRP) {
+        vec4 k[GRP], v[GRP];
+        [[unroll]] for (uint u = 0; u < GRP; u++) {
+            const uint y = min(i + u, end - 1);
+#ifdef NC
+            const uint c = sel ? list[t * p.budget + y] : y;
+#elif defined(SEL)
+            const uint c = !sel ? y : y < p.budget * 4 ? list[t * p.budget + y / 4] * 4 + (y & 3u) : full * 4 + y - p.budget * 4;
+#else
+            const uint c = y;
+#endif
+#ifdef KV4
+            const uint z = (KVH * p.ctx + c) * KVW; k[u] = take(kq[z + l / 2], kq[z + 32 + (l >> 5)], l); v[u] = take(vq[z + l / 2], vq[z + 32 + (l >> 5)], l);
+#else
+            k[u] = vec4(kc[co + c * 64]); v[u] = vec4(vc[co + c * 64]);
+#endif
+        }
+        [[unroll]] for (uint h = 0; h < S4; h++) {
+            vec4 s[GRP], nm = m[h];
+            [[unroll]] for (uint u = 0; u < GRP; u++) { s[u] = subgroupAdd(vec4(dot(qq[4 * h], k[u]), dot(qq[4 * h + 1], k[u]), dot(qq[4 * h + 2], k[u]), dot(qq[4 * h + 3], k[u]))); if (i + u >= end) s[u] = vec4(-1e30); nm = max(nm, s[u]); }
+            const vec4 ro = exp(m[h] - nm); m[h] = nm; z[h] *= ro; [[unroll]] for (uint j = 0; j < 4; j++) a[4 * h + j] *= ro[j];
+            [[unroll]] for (uint u = 0; u < GRP; u++) { const vec4 r = exp(s[u] - nm); z[h] += r; [[unroll]] for (uint j = 0; j < 4; j++) a[4 * h + j] += v[u] * r[j]; }
+        }
+    }
+#ifdef STAGE1
+    const uint o = ((t * (p.heads / SH) + kh) * np + pa) * SH * 65;
+    [[unroll]] for (uint h = 0; h < SH; h++) { pb[o + h * 65 + l] = a[h]; if (l == 0) pb[o + h * 65 + 64] = vec4(m[h / 4][h & 3], z[h / 4][h & 3], 0, 0); }
+#else
+    [[unroll]] for (uint h = 0; h < SH; h++) {                      // merge the slices head by head
+        av[part][l] = a[h]; if (l == 0) ms[part] = vec2(m[h / 4][h & 3], z[h / 4][h & 3]);
+        barrier(); const uint hd = kh * SH + h;
+        if (part == 0) {
+            float mm = -1e30, zz = 0.0; vec4 r = vec4(0);
+            [[unroll]] for (uint i = 0; i < PARTS; i++) mm = max(mm, ms[i].x);
+            [[unroll]] for (uint i = 0; i < PARTS; i++) { const float e = exp(ms[i].x - mm); zz += ms[i].y * e; r += av[i][l] * e; }
+            const uint go = (t * p.heads + hd) * 512 + 256 + l * 4;
+#ifdef KV4
+            r = wht(r, l);
+#endif
+#ifdef NC
+            r = r / zz;
+#else
+            r = r / zz / (1.0 + exp(-vec4(g[go], g[go + 1], g[go + 2], g[go + 3])));
+#endif
+            [[unroll]] for (uint i = 0; i < 4; i++) res[l * 4 + i] = r[i];
+        }
+        barrier();
+        if (gl_LocalInvocationIndex < 8) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[gl_LocalInvocationIndex * 32 + i]; put_block((t * p.heads + hd) * 8 + gl_LocalInvocationIndex, v); }
+        barrier();
+    }
+#endif
+}

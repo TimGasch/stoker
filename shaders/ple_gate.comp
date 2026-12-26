@@ -1,0 +1,45 @@
+//! ple_gate
+//! ple_gate_fn -DFN
+// N-gram layer, part 1: gate per stream from normalised key and hidden state, gated value into res, normalised copy into a ring by position.
+// x = stream, y = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer R { float res[]; };              // [T][4][2048]
+layout(binding = 1, std430) readonly buffer K { float key[]; };     // [T][4][2048]
+layout(binding = 2, std430) readonly buffer V { float val[]; };     // [T][2048]
+layout(binding = 3, std430) readonly buffer NK { float nk[]; };     // [4][2048]
+layout(binding = 4, std430) readonly buffer NQ { float nq[]; };
+layout(binding = 5, std430) readonly buffer NC { float nc[]; };
+layout(binding = 6, std430) writeonly buffer H { float ring[]; };   // [RING][8192]
+layout(binding = 7, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { float eps; uint ring; } p;
+#include "dims.glsl"
+#ifdef FN
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = gl_SubgroupInvocationID * VPL, o = (t * 4 + s) * DN + b; const bool on = ON(gl_SubgroupInvocationID); float k[VPL], q[VPL], kk = 0.0, qq = 0.0;
+    [[unroll]] for (uint i = 0; i < VPL; i++) k[i] = q[i] = 0.0;
+    if (on) [[unroll]] for (uint i = 0; i < VPL; i++) { k[i] = key[o + i]; q[i] = res[o + i]; kk += k[i] * k[i]; qq += q[i] * q[i]; }
+    kk = inversesqrt(subgroupAdd(kk) / float(DN) + p.eps); qq = inversesqrt(subgroupAdd(qq) / float(DN) + p.eps);
+    float d = 0.0; if (on) [[unroll]] for (uint i = 0; i < VPL; i++) d += k[i] * nk[s * DN + b + i] * q[i] * nq[s * DN + b + i];
+    d = subgroupAdd(d) * kk * qq / sqrt(float(DN));
+    const float g = 1.0 / (1.0 + exp(-sign(d) * sqrt(max(abs(d), 1e-6)))); float v[VPL], vv = 0.0;
+    if (on) [[unroll]] for (uint i = 0; i < VPL; i++) { v[i] = val[t * DN + b + i] * g; vv += v[i] * v[i]; }
+    vv = inversesqrt(subgroupAdd(vv) / float(DN) + p.eps);
+    if (on) [[unroll]] for (uint i = 0; i < VPL; i++) { res[o + i] = q[i] + v[i]; ring[((pos + t) % p.ring * 4 + s) * DN + b + i] = v[i] * vv * nc[s * DN + b + i]; }
+}
+#else
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = gl_SubgroupInvocationID * 32, o = (t * 4 + s) * 2048 + b; float k[32], q[32], kk = 0.0, qq = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) { k[i] = key[o + i]; q[i] = res[o + i]; kk += k[i] * k[i]; qq += q[i] * q[i]; }
+    kk = inversesqrt(subgroupAdd(kk) / 2048.0 + p.eps); qq = inversesqrt(subgroupAdd(qq) / 2048.0 + p.eps);
+    float d = 0.0; [[unroll]] for (uint i = 0; i < 32; i++) d += k[i] * nk[s * 2048 + b + i] * q[i] * nq[s * 2048 + b + i];
+    d = subgroupAdd(d) * kk * qq / sqrt(2048.0);
+    const float g = 1.0 / (1.0 + exp(-sign(d) * sqrt(max(abs(d), 1e-6)))); float v[32], vv = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = val[t * 2048 + b + i] * g; vv += v[i] * v[i]; }
+    vv = inversesqrt(subgroupAdd(vv) / 2048.0 + p.eps);
+    [[unroll]] for (uint i = 0; i < 32; i++) { res[o + i] = q[i] + v[i]; ring[((pos + t) % p.ring * 4 + s) * 2048 + b + i] = v[i] * vv * nc[s * 2048 + b + i]; }
+}
+#endif

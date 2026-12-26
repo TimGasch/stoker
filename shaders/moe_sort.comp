@@ -1,0 +1,30 @@
+//! moe_sort -DEX=256 -DTU=16 -DTD=32
+//! moe_sort_fn -DEX=512 -DTU=20 -DTD=40 -DTH=10
+//! moe_sort_nc -DEX=512 -DTU=64 -DTD=12
+//! moe_sort_gm -DEX=128 -DTU=22 -DTD=44
+//! moe_sort_in -DEX=128 -DTU=36 -DTD=36
+// Prefill: groups the token-expert instances by expert (counting sort) and cuts every group into units of up to 16 columns.
+// One workgroup. Output: list of instances, units (expert, first list entry, count), arguments for two indirect dispatches.
+#version 460
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer E { uint id[]; };       // [T][8]
+layout(binding = 1, std430) writeonly buffer L { uint list[]; };    // instances = token * 8 + rank
+layout(binding = 2, std430) writeonly buffer U { uvec4 unit[]; };
+layout(binding = 3, std430) writeonly buffer A { uint arg[]; };     // gate+up: 16 tiles x units; down: 32 tiles x units
+layout(push_constant) uniform P { uint n; } p;                       // instances
+shared uint cnt[EX]; shared uint start[EX];
+void main() {
+    const uint l = gl_LocalInvocationIndex; for (uint i = l; i < EX; i += 256) cnt[i] = 0; barrier();
+    for (uint i = l; i < p.n; i += 256) atomicAdd(cnt[id[i]], 1u);
+    barrier();
+    if (l == 0) {
+        uint s = 0, u = 0;
+        for (uint e = 0; e < EX; e++) { const uint c = cnt[e]; for (uint k = 0; k < c; k += 16) unit[u++] = uvec4(e, s + k, min(16u, c - k), 0); start[e] = s; s += c; }
+        arg[0] = TU; arg[1] = u; arg[2] = 1; arg[3] = TD; arg[4] = u; arg[5] = 1;
+#ifdef TH
+        arg[6] = TH; arg[7] = u; arg[8] = 1;             // gate and up in different formats: two passes
+#endif
+    }
+    barrier();
+    for (uint i = l; i < p.n; i += 256) list[atomicAdd(start[id[i]], 1u)] = i;
+}

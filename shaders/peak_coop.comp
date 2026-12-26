@@ -1,0 +1,29 @@
+//! peak_coop_f16 -DTA=float16_t -DTC=float16_t
+//! peak_coop_f16_f32 -DTA=float16_t -DTC=float
+//! peak_coop_i8 -DTA=int8_t -DTC=int -DINT
+// Cooperative matrix peak: repeated C += A*B on registers.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint ITERS = 64;
+layout(constant_id = 2) const uint M = 16;
+layout(constant_id = 3) const uint N = 16;
+layout(constant_id = 4) const uint K = 16;
+layout(binding = 0, std430) buffer R { float r[]; };
+layout(push_constant) uniform P { float s; uint q; } p;
+void main() {
+    TA v = TA(p.s) + TA(gl_SubgroupID);
+    coopmat<TA, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a = coopmat<TA, gl_ScopeSubgroup, M, K, gl_MatrixUseA>(v);
+    coopmat<TA, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b = coopmat<TA, gl_ScopeSubgroup, K, N, gl_MatrixUseB>(TA(p.q));
+    a[0] = TA(gl_SubgroupInvocationID); b[0] = TA(gl_SubgroupInvocationID);
+    coopmat<TC, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> c[4];
+    [[unroll]] for (int i = 0; i < 4; i++) c[i] = coopmat<TC, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(TC(i));
+    for (uint i = 0; i < ITERS; i++) [[unroll]] for (int j = 0; j < 4; j++) c[j] = coopMatMulAdd(a, b, c[j]);
+    TC s = TC(0);
+    [[unroll]] for (int i = 0; i < 4; i++) s += c[i][0];
+    if (float(s) == 12344.0) r[0] = 1.0;
+}

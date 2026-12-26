@@ -1,0 +1,25 @@
+//! moe_act
+//! moe_act_fn -DFN
+// silu(gate) * up per expert instance -> matrix input for the down projection. Input rows: 512 gate, 512 up.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "dims.glsl"
+layout(local_size_x = FFB) in;
+layout(binding = 0, std430) readonly buffer Y { float y[]; };       // [inst][1024]
+layout(binding = 1, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 2, std430) writeonly buffer S { vec2 xs[]; };
+#include "fx.glsl"
+#ifdef FN
+void main() {
+    const uint n = gl_WorkGroupID.x, b = gl_LocalInvocationIndex; float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = 0.0;      // zeros behind the end of a row that is no multiple of 256
+    if (b < FF / 32) [[unroll]] for (uint i = 0; i < 32; i++) { const float a = y[n * (2 * FF) + b * 32 + i]; v[i] = a / (1.0 + exp(-a)) * y[n * (2 * FF) + FF + b * 32 + i]; }
+    put_block(n * FFB + b, v);
+}
+#else
+void main() {
+    const uint n = gl_WorkGroupID.x, b = gl_LocalInvocationIndex; float v[32];
+    [[unroll]] for (uint i = 0; i < 32; i++) { const float a = y[n * 1024 + b * 32 + i]; v[i] = a / (1.0 + exp(-a)) * y[n * 1024 + 512 + b * 32 + i]; }
+    put_block(n * 16 + b, v);
+}
+#endif

@@ -1,0 +1,46 @@
+//! moe_top
+//! moe_top_fn -DFN
+// Router: the 8 largest of 256 logits, softmax over them (same as softmax over all, renormalised). One workgroup per token.
+// Lower expert index wins ties. Also counts expert use for placement.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer L { float l[]; };       // [T][257], last = shared-expert gate
+layout(binding = 1, std430) writeonly buffer E { uint id[]; };      // [T][8]
+layout(binding = 2, std430) writeonly buffer W { float wt[]; };     // [T][9], last = sigmoid of the shared gate
+layout(binding = 3, std430) buffer C { uint use[]; };               // [layer][256]
+layout(push_constant) uniform P { uint layer; } p;
+#include "dims.glsl"
+#ifdef FN
+void main() {
+    const uint t = gl_WorkGroupID.x, i = gl_SubgroupInvocationID; float v[EXN / 64]; [[unroll]] for (uint j = 0; j < EXN / 64; j++) v[j] = l[t * (EXN + 1) + j * 64 + i];
+    float b[USED]; uint k[USED];
+    [[unroll]] for (uint e = 0; e < USED; e++) {
+        float m = -1e38; [[unroll]] for (uint j = 0; j < EXN / 64; j++) m = max(m, v[j]); m = subgroupMax(m); uint c = 0xffffffffu;
+        [[unroll]] for (int j = EXN / 64 - 1; j >= 0; j--) if (v[j] == m) c = uint(j) * 64 + i;
+        c = subgroupMin(c); b[e] = m; k[e] = c;
+        [[unroll]] for (uint j = 0; j < EXN / 64; j++) if (c == j * 64 + i) v[j] = -1e38;
+    }
+    if (!subgroupElect()) return;
+    float z = 0.0; [[unroll]] for (int e = 0; e < USED; e++) z += exp(b[e] - b[0]);
+    [[unroll]] for (int e = 0; e < USED; e++) { id[t * USED + e] = k[e]; wt[t * (USED + 1) + e] = exp(b[e] - b[0]) / z; atomicAdd(use[p.layer * EXN + k[e]], 1u); }
+    wt[t * (USED + 1) + USED] = 1.0 / (1.0 + exp(-l[t * (EXN + 1) + EXN]));
+}
+#else
+void main() {
+    const uint t = gl_WorkGroupID.x, i = gl_SubgroupInvocationID; vec4 v = vec4(l[t * 257 + i], l[t * 257 + 64 + i], l[t * 257 + 128 + i], l[t * 257 + 192 + i]);
+    float b[8]; uint k[8];
+    [[unroll]] for (int e = 0; e < 8; e++) {
+        const float m = subgroupMax(max(max(v.x, v.y), max(v.z, v.w))); uint c = 0xffffffffu;
+        [[unroll]] for (int j = 3; j >= 0; j--) if (v[j] == m) c = uint(j) * 64 + i;
+        c = subgroupMin(c); b[e] = m; k[e] = c;
+        if ((c & 63u) == i) v[c >> 6] = -1e38;
+    }
+    if (!subgroupElect()) return;
+    float z = 0.0; [[unroll]] for (int e = 0; e < 8; e++) z += exp(b[e] - b[0]);
+    [[unroll]] for (int e = 0; e < 8; e++) { id[t * 8 + e] = k[e]; wt[t * 9 + e] = exp(b[e] - b[0]) / z; atomicAdd(use[p.layer * 256 + k[e]], 1u); }
+    wt[t * 9 + 8] = 1.0 / (1.0 + exp(-l[t * 257 + 256]));
+}
+#endif

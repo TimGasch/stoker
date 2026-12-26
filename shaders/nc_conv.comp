@@ -1,0 +1,23 @@
+// NemoChonk recurrent layer, part 1: causal convolution (kernel 4) over one of q | k | v, SiLU, L2 norm per head for q and k. All tokens in parallel.
+// The last three inputs of a pass become the state of the next one (two buffers in turns). x = head, y = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer X { float x[]; };       // [T][stride]
+layout(binding = 1, std430) readonly buffer C { float so[]; };      // [3][16896], oldest first
+layout(binding = 2, std430) writeonly buffer E { float sn[]; };
+layout(binding = 3, std430) readonly buffer W { float w[]; };       // [16896][4]
+layout(binding = 4, std430) writeonly buffer O { float o[]; };      // [T][16896]
+layout(push_constant) uniform P { uint first, dim, stride, T, norm; } p;   // first channel of this part, channels per head (64 or 128)
+float in_(int t, uint c) { return t >= 0 ? x[uint(t) * p.stride + c] : so[uint(t + 3) * 16896 + p.first + c]; }
+void main() {
+    const uint hd = gl_WorkGroupID.x, l = gl_SubgroupInvocationID, n = p.dim / 64; const int t = int(gl_WorkGroupID.y); vec2 r = vec2(0);
+    [[unroll]] for (uint i = 0; i < 2; i++) if (i < n) {
+        const uint c = hd * p.dim + i * 64 + l, g = (p.first + c) * 4; const float a = in_(t - 3, c) * w[g] + in_(t - 2, c) * w[g + 1] + in_(t - 1, c) * w[g + 2] + in_(t, c) * w[g + 3]; r[i] = a / (1.0 + exp(-a));
+        const int k = t - int(p.T) + 3; if (k >= 0) sn[uint(k) * 16896 + p.first + c] = in_(t, c);
+        if (t == 0) for (uint e = 0; e + p.T < 3; e++) sn[e * 16896 + p.first + c] = so[(e + p.T) * 16896 + p.first + c];
+    }
+    if (p.norm != 0) r *= inversesqrt(subgroupAdd(dot(r, r)) + 1e-6);
+    [[unroll]] for (uint i = 0; i < 2; i++) if (i < n) o[uint(t) * 16896 + p.first + hd * p.dim + i * 64 + l] = r[i];
+}

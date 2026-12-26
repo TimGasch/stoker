@@ -1,0 +1,32 @@
+// Gated delta net, part 1: causal convolution (kernel 4) over q|k|v, SiLU, L2 norm of q and k per head; per-head gate and beta.
+// The state is only advanced by tokens that are certain: first the KEEP tokens of the previous call that were accepted (inputs kept
+// in XP), then, if commit is set, the new ones. Tokens that are not committed stay replayable.
+// 64 lanes x 2 = one head of 128 channels per workgroup; x = head slot (q heads, k heads, v heads), y = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { float x[]; };       // [T][ch]
+layout(binding = 1, std430) buffer C { float st[]; };               // [3][ch], oldest first
+layout(binding = 2, std430) readonly buffer W { float w[]; };       // [ch][4]
+layout(binding = 3, std430) writeonly buffer O { float o[]; };      // [T][ch]
+layout(binding = 4, std430) readonly buffer QP { float xp[]; };     // inputs of the previous call
+layout(binding = 5, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint ch, nk, T; float eps; uint commit, xs; } p;   // xs = stride of the input rows   // nk = heads in q and in k
+void save(uint hd, float past[2][3]) { [[unroll]] for (uint i = 0; i < 2; i++) [[unroll]] for (uint k = 0; k < 3; k++) st[k * p.ch + hd * 128 + i * 64 + gl_SubgroupInvocationID] = past[i][k]; }
+void main() {
+    const uint hd = gl_WorkGroupID.x; float past[2][3];
+    [[unroll]] for (uint i = 0; i < 2; i++) { const uint c = hd * 128 + i * 64 + gl_SubgroupInvocationID; [[unroll]] for (uint k = 0; k < 3; k++) past[i][k] = st[k * p.ch + c]; }
+    for (uint t = 0; t < keep; t++) [[unroll]] for (uint i = 0; i < 2; i++) { past[i][0] = past[i][1]; past[i][1] = past[i][2]; past[i][2] = xp[t * p.xs + hd * 128 + i * 64 + gl_SubgroupInvocationID]; }
+    if (keep > 0 && p.commit == 0) save(hd, past);
+    for (uint t = 0; t < p.T; t++) {
+        float r[2]; [[unroll]] for (uint i = 0; i < 2; i++) {
+            const uint c = hd * 128 + i * 64 + gl_SubgroupInvocationID; const float n = x[t * p.xs + c];
+            const float a = past[i][0] * w[c * 4] + past[i][1] * w[c * 4 + 1] + past[i][2] * w[c * 4 + 2] + n * w[c * 4 + 3];
+            past[i][0] = past[i][1]; past[i][1] = past[i][2]; past[i][2] = n; r[i] = a / (1.0 + exp(-a));
+        }
+        const float s = hd < 2 * p.nk ? inversesqrt(subgroupAdd(r[0] * r[0] + r[1] * r[1]) + p.eps) : 1.0;
+        [[unroll]] for (uint i = 0; i < 2; i++) o[t * p.ch + hd * 128 + i * 64 + gl_SubgroupInvocationID] = r[i] * s;
+    }
+    if (p.commit != 0) save(hd, past);
+}

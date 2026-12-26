@@ -1,0 +1,26 @@
+// Exact top-k selection by three histogram passes over the bits of the non-negative scores: 13 + 12 + 7 bits.
+// PASS 0..2: histogram of the digit among scores that match the prefix found so far. x = group of 16384 blocks, y = token.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint PASS = 0;
+layout(constant_id = 1) const uint UNIT = 4;         // positions per candidate: blocks of 4 (Qwen 4) or single tokens (NemoChonk)
+layout(binding = 0, std430) readonly buffer S { uint sc[]; };
+layout(binding = 1, std430) buffer H { uint hist[]; };              // [T][8192]
+layout(binding = 2, std430) readonly buffer Z { uint st[]; };       // [T][2] prefix, still to take
+layout(binding = 3, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint blocks, t0; } p;
+const uint N = PASS == 0 ? 8192 : PASS == 1 ? 4096 : 128;
+shared uint h[N];
+void main() {
+    const uint t = gl_WorkGroupID.y, n = (pos + p.t0 + t + 1) / UNIT, pre = st[t * 2];
+    for (uint i = gl_LocalInvocationIndex; i < N; i += 256) h[i] = 0;
+    barrier();
+    for (uint j = 0; j < 64; j++) {
+        const uint b = gl_WorkGroupID.x * 16384 + j * 256 + gl_LocalInvocationIndex; if (b >= n) break; const uint v = sc[t * p.blocks + b];
+        const bool in_ = PASS == 0 || (PASS == 1 ? v >> 19 == pre : v >> 7 == pre);
+        if (in_) atomicAdd(h[PASS == 0 ? v >> 19 : PASS == 1 ? (v >> 7) & 4095u : v & 127u], 1u);
+    }
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < N; i += 256) if (h[i] != 0) atomicAdd(hist[t * 8192 + i], h[i]);
+}

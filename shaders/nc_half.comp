@@ -1,0 +1,7 @@
+// f32 -> f16, natural order. x = group of 256 values.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer I { float a[]; };
+layout(binding = 1, std430) writeonly buffer O { float16_t o[]; };
+void main() { o[gl_GlobalInvocationID.x] = float16_t(a[gl_GlobalInvocationID.x]); }

@@ -1,0 +1,30 @@
+//! peak_f32 -DT=vec4 -DS=float
+//! peak_f16 -DT=f16vec4 -DS=float16_t
+//! peak_dot -DDOT=1
+// Arithmetic peak: chains of dependent multiply-adds on registers only.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint ITERS = 64;
+layout(binding = 0, std430) buffer R { float r[]; };
+layout(push_constant) uniform P { float s; uint q; } p;
+void main() {
+#ifdef DOT
+    int a = int(gl_LocalInvocationIndex), b = a + 1, c = a + 2, d = a + 3;
+    int k = int(p.q) + a;
+    for (uint i = 0; i < ITERS; i++) [[unroll]] for (int j = 0; j < 16; j++) {   // 4 dots x 16
+        a = dotPacked4x8AccSatEXT(b, k, a); b = dotPacked4x8AccSatEXT(c, k, b); c = dotPacked4x8AccSatEXT(d, k, c); d = dotPacked4x8AccSatEXT(a, k, d);
+    }
+    if (a + b + c + d == 123456789) r[0] = 1.0;
+#else
+    T a = T(S(gl_LocalInvocationIndex) * S(1e-3)) + T(S(0.1), S(0.2), S(0.3), S(0.4)), b = a + S(1), c = a + S(2), d = a + S(3);
+    T k = T(S(p.s));
+    for (uint i = 0; i < ITERS; i++) [[unroll]] for (int j = 0; j < 16; j++) {   // 4 vec4 fma x 16
+        a = fma(a, k, b); b = fma(b, k, c); c = fma(c, k, d); d = fma(d, k, a);
+    }
+    T e = a + b + c + d;
+    if (float(e.x + e.y + e.z + e.w) == 12344.0) r[0] = 1.0;   // must be representable in f16, else the compiler drops the loop
+#endif
+}

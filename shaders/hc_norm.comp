@@ -1,0 +1,44 @@
+//! hc_norm
+//! hc_norm_fn -DFN
+// Hyper-connection stage: res[s] += y * 2 sigmoid(inject[s] / 4)  (ADD bit 0), then per stream RMS norm times gamma (ADD bit 1)
+// -> f32 copy and matrix input. x = stream (0..3), y = token; 64 lanes x 32 values = one stream of 2048.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint DO = 3;
+layout(binding = 0, std430) buffer R { float res[]; };              // [T][4][2048]
+layout(binding = 1, std430) readonly buffer Y { float y[]; };       // [T][2048]
+layout(binding = 2, std430) readonly buffer I { float inj[]; };     // [T][istride], the 4 inject values at ioff
+layout(binding = 3, std430) readonly buffer G { float gam[]; };     // [4][2048]
+layout(binding = 4, std430) writeonly buffer N { float xn[]; };     // [T][8192]
+layout(binding = 5, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 6, std430) writeonly buffer S { vec2 xs[]; };
+layout(push_constant) uniform P { float eps; uint istride, ioff; } p;
+#include "dims.glsl"
+#include "fx.glsl"
+#ifdef FN
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = gl_LocalInvocationIndex, o = (t * 4 + s) * DN + b * VPL; float v[VPL], a = 0.0;
+    [[unroll]] for (uint i = 0; i < VPL; i++) v[i] = 0.0;
+    if (ON(b)) [[unroll]] for (uint i = 0; i < VPL; i++) v[i] = res[o + i];
+    if ((DO & 1) != 0 && ON(b)) { const float w = 2.0 / (1.0 + exp(-0.25 * inj[t * p.istride + p.ioff + s])); [[unroll]] for (uint i = 0; i < VPL; i++) { v[i] += w * y[t * DN + b * VPL + i]; res[o + i] = v[i]; } }
+    if ((DO & 2) == 0) return;
+    [[unroll]] for (uint i = 0; i < VPL; i++) a += v[i] * v[i];
+    a = inversesqrt(subgroupAdd(a) / float(DN) + p.eps); if (!ON(b)) return;
+    [[unroll]] for (uint i = 0; i < VPL; i++) { v[i] *= a * gam[s * DN + b * VPL + i]; xn[o + i] = v[i]; }
+    [[unroll]] for (uint k = 0; k < VPL / 32; k++) { float q[32]; [[unroll]] for (uint i = 0; i < 32; i++) q[i] = v[k * 32 + i]; put_block(o / 32 + k, q); }
+}
+#else
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = gl_LocalInvocationIndex, o = (t * 4 + s) * 2048 + b * 32; float v[32], a = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[o + i];
+    if ((DO & 1) != 0) { const float w = 2.0 / (1.0 + exp(-0.25 * inj[t * p.istride + p.ioff + s])); [[unroll]] for (uint i = 0; i < 32; i++) { v[i] += w * y[t * 2048 + b * 32 + i]; res[o + i] = v[i]; } }
+    if ((DO & 2) == 0) return;
+    [[unroll]] for (uint i = 0; i < 32; i++) a += v[i] * v[i];
+    a = inversesqrt(subgroupAdd(a) / 2048.0 + p.eps);
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] *= a * gam[s * 2048 + b * 32 + i]; xn[o + i] = v[i]; }
+    put_block((t * 4 + s) * 64 + b, v);
+}
+#endif

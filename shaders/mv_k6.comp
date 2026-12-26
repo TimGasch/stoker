@@ -1,0 +1,77 @@
+//! me_k6 -DC=1 -DU=4 -DMOE
+//! mv_k6_c1 -DC=1 -DU=4
+//! mv_k6_c2 -DC=2 -DU=1
+//! mv_k6_c3 -DC=3 -DU=1
+//! mv_k6_c4 -DC=4 -DU=1
+//! mv_k6_c6 -DC=6 -DU=1
+//! mv_k6_c8 -DC=8 -DU=1
+// Do not use U = 2 for two columns: driver 26.12.1 generates wrong code for it (JOURNAL E-017); tests/test_kernels.cpp checks every width.
+// Y = W * X for a K6T64 matrix (Q6_K repacked, see src/tile.hpp) and C activation columns; same scheme as mv_k4.comp.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(constant_id = 0) const uint SPLIT = 8;
+layout(local_size_x_id = 1) in;                      // = 64 * SPLIT
+#ifdef MOE
+// Experts: x = tile, y = instance (token * 8 + rank). The table holds the GPU address of every expert, in VRAM or in system RAM.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WR { uvec4 w[]; };
+layout(binding = 0, std430) readonly buffer AT { uvec2 table[]; };  // [layer][256]
+layout(binding = 4, std430) readonly buffer ID { uint id[]; };      // [T][8]
+#define WGT W.w
+#else
+layout(binding = 0, std430) readonly buffer WB { uvec4 w[]; };
+#define WGT w
+#endif
+struct XB { uvec4 hi[2]; uvec4 lo[2]; };
+layout(binding = 1, std430) readonly buffer X { XB xb[]; };
+layout(binding = 2, std430) readonly buffer S { vec2 xs[]; };     // [col][block of 32]: scale, sum
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows, sb, xstride, ystride;
+#ifdef MOE
+    uint first, off, per;    // first table entry of the layer, byte offset of the matrix in the expert, instances per activation column
+#endif
+} p;
+shared float acc[C][64 * SPLIT];
+const uint LINES = 13u * 64u + 16u;                  // uvec4 per tile and super-block
+// dot of 16 weights (4 groups of 4) with their activations
+int dot4(uvec4 q, uvec4 x) { int a = 0; [[unroll]] for (int i = 0; i < 4; i++) a = dotPacked4x8AccSatEXT(int(q[i]), int(x[i]), a); return a; }
+uvec2 advance(uvec2 a, uint o) { uint c; const uint l = uaddCarry(a.x, o, c); return uvec2(l, a.y + c); }
+void main() {
+    const uint row = gl_SubgroupInvocationID, part = gl_SubgroupID, tile = gl_WorkGroupID.x;
+#ifdef MOE
+    const uint ycol = gl_WorkGroupID.y, xcol = ycol / p.per; WR W = WR(advance(table[p.first + id[ycol]], p.off));
+#else
+    const uint xcol = 0, ycol = 0;
+#endif
+    const uint b0 = part * p.sb / SPLIT, b1 = (part + 1) * p.sb / SPLIT;
+    float sum[C]; [[unroll]] for (int c = 0; c < C; c++) sum[c] = 0.0;
+    for (uint b = b0; b < b1; b++) {
+        const uint o = (tile * p.sb + b) * LINES + row;
+        const uvec4 sc = WGT[o]; const float d = unpackHalf2x16(WGT[(tile * p.sb + b) * LINES + 832u + (row >> 2)][row & 3u]).x * 0.25;   // codes are stored times 4
+        [[dont_unroll]] for (uint g = 0; g < 8; g += U) {
+            [[unroll]] for (uint i = 0; i < U; i++) {
+                const uint j = g + i, ln = o + 64u + (j >> 1) * 192u;
+                const uvec4 L = WGT[ln + (j & 1u) * 64u], H = WGT[ln + 128u]; const uvec2 h = (j & 1u) == 0 ? H.xy : H.zw;
+                // 6-bit two's complement moved to the top of each byte: value * 4 without sign extension
+                const uvec4 q0 = (uvec4(L.x << 2, L.x >> 2, L.y << 2, L.y >> 2) & 0x3c3c3c3cu) | (uvec4(h.x << 6, h.x << 4, h.x << 2, h.x) & 0xc0c0c0c0u);
+                const uvec4 q1 = (uvec4(L.z << 2, L.z >> 2, L.w << 2, L.w >> 2) & 0x3c3c3c3cu) | (uvec4(h.y << 6, h.y << 4, h.y << 2, h.y) & 0xc0c0c0c0u);
+                const uint sw = sc[j >> 1] >> (16u * (j & 1u));
+                const vec2 s = vec2(bitfieldExtract(int(sw), 0, 8), bitfieldExtract(int(sw), 8, 8)) * d;
+                [[unroll]] for (int c = 0; c < C; c++) {
+                    const uint xi = (xcol + uint(c)) * p.xstride + b * 8u + j;
+                    const int a0 = dot4(q0, xb[xi].hi[0]) * 256 + dot4(q0, xb[xi].lo[0]), a1 = dot4(q1, xb[xi].hi[1]) * 256 + dot4(q1, xb[xi].lo[1]);
+                    sum[c] = fma(xs[xi].x, s.x * float(a0) + s.y * float(a1), sum[c]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (int c = 0; c < C; c++) acc[c][part * 64 + row] = sum[c];
+    barrier();
+    if (part == 0 && tile * 64 + row < p.rows) {
+        [[unroll]] for (int c = 0; c < C; c++) { float t = 0.0; [[unroll]] for (uint i = 0; i < SPLIT; i++) t += acc[c][i * 64 + row]; y[(ycol + uint(c)) * p.ystride + tile * 64 + row] = t; }
+    }
+}

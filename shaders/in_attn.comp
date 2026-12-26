@@ -1,0 +1,56 @@
+//! in_attn
+//! in_attnp -DPARTIAL
+// Inkling attention: 3 query heads per key head, score = q.k / sqrt(128) + r . bias[distance] (distances below 1024), softmax together with a "sink" of value 0
+// whose score is given per head, window of win positions (0: all), sigmoid gate -> matrix input. x = key/value head, y = token.
+// PARTIAL (few tokens, long text): z = one of `slices` workgroups per head and token; writes sums that in_merge.comp puts together.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+const uint PARTS = 8, GRP = 4, SH = 3;
+layout(local_size_x = 512) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][24][128]
+layout(binding = 1, std430) readonly buffer K { float16_t kc[]; };  // [kv head][cell][128]
+layout(binding = 2, std430) readonly buffer V { float16_t vc[]; };
+layout(binding = 3, std430) readonly buffer R { float r[]; };       // [T][24][16]
+layout(binding = 4, std430) readonly buffer B { float rb[]; };      // [1024][16]
+layout(binding = 5, std430) readonly buffer N { float sink[]; };    // [T][ss]
+layout(binding = 6, std430) readonly buffer G { float g[]; };       // [T][3072]
+layout(binding = 7, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 8, std430) writeonly buffer S { vec2 xs[]; };
+layout(binding = 9, std430) readonly buffer U { uint pos; };
+#ifdef PARTIAL
+layout(binding = 10, std430) writeonly buffer PB { vec2 pb[]; };    // [t][kv head][part][head][65]: 64 x sum, then (max, sum of weights)
+#endif
+layout(push_constant) uniform P { uint ring, win, ss, slices; } p;
+#include "fx.glsl"
+shared vec2 av[PARTS][64]; shared vec2 ms[PARTS]; shared float res[128];
+void main() {
+    const uint kh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, sub = gl_SubgroupID, part = gl_WorkGroupID.z * PARTS + sub, np = p.slices * PARTS, at = pos + t, end0 = at + 1, first = p.win != 0 && end0 > p.win ? end0 - p.win : 0, n = end0 - first;
+    vec2 qq[SH], a[SH]; float rr[SH]; vec3 m, z;
+    [[unroll]] for (uint h = 0; h < SH; h++) { const uint hd = kh * SH + h, o = (t * 24 + hd) * 128 + l; qq[h] = vec2(q[o], q[o + 64]) * 0.08838834764831845; rr[h] = l < 16 ? r[(t * 24 + hd) * 16 + l] : 0.0; a[h] = vec2(0); m[h] = part == 0 ? sink[t * p.ss + hd] : -1e30; z[h] = part == 0 ? 1.0 : 0.0; }
+    const uint end = uint(uint64_t(part + 1) * n / np);
+    for (uint i = uint(uint64_t(part) * n / np); i < end; i += GRP) {
+        vec2 v[GRP]; vec3 s[GRP];
+        [[unroll]] for (uint u = 0; u < GRP; u++) {
+            const uint y = first + min(i + u, end - 1), c = (kh * p.ring + y % p.ring) * 128 + l, dist = at - y; const vec2 k = vec2(kc[c], kc[c + 64]); v[u] = vec2(vc[c], vc[c + 64]); const float b = l < 16 && dist < 1024 ? rb[dist * 16 + l] : 0.0;
+            s[u] = vec3(dot(qq[0], k) + rr[0] * b, dot(qq[1], k) + rr[1] * b, dot(qq[2], k) + rr[2] * b);
+        }
+        [[unroll]] for (uint u = 0; u < GRP; u++) { s[u] = subgroupAdd(s[u]); if (i + u >= end) s[u] = vec3(-1e30); }
+        const vec3 nm = max(m, max(max(s[0], s[1]), max(s[2], s[3]))), ro = exp(m - nm); m = nm; z *= ro; [[unroll]] for (uint h = 0; h < SH; h++) a[h] *= ro[h];
+        [[unroll]] for (uint u = 0; u < GRP; u++) { const vec3 e = exp(s[u] - nm); z += e; [[unroll]] for (uint h = 0; h < SH; h++) a[h] += v[u] * e[h]; }
+    }
+#ifdef PARTIAL
+    const uint o = ((t * 8 + kh) * np + part) * SH * 65; [[unroll]] for (uint h = 0; h < SH; h++) { pb[o + h * 65 + l] = a[h]; if (l == 0) pb[o + h * 65 + 64] = vec2(m[h], z[h]); }
+#else
+    [[unroll]] for (uint h = 0; h < SH; h++) {
+        av[sub][l] = a[h]; if (l == 0) ms[sub] = vec2(m[h], z[h]); barrier(); const uint hd = kh * SH + h;
+        if (sub == 0) {
+            float mm = -1e30, zz = 0.0; vec2 y = vec2(0); [[unroll]] for (uint i = 0; i < PARTS; i++) mm = max(mm, ms[i].x); [[unroll]] for (uint i = 0; i < PARTS; i++) { const float f = exp(ms[i].x - mm); zz += ms[i].y * f; y += av[i][l] * f; }
+            const uint o = (t * 24 + hd) * 128 + l; res[l] = y.x / zz / (1.0 + exp(-g[o])); res[64 + l] = y.y / zz / (1.0 + exp(-g[o + 64]));
+        }
+        barrier(); const uint b = gl_LocalInvocationIndex; if (b < 4) { float o[32]; [[unroll]] for (uint i = 0; i < 32; i++) o[i] = res[b * 32 + i]; put_block((t * 24 + hd) * 4 + b, o); } barrier();
+    }
+#endif
+}

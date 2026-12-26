@@ -1,0 +1,18 @@
+// Inkling queries (128) and relative position vectors (16) of a head: scale, length limited, on full layers times a factor that grows with log(position).
+// x = head, y = token.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { float q[]; };       // [T][24][128]
+layout(binding = 1, std430) readonly buffer S { float qs[]; };      // [24][128]
+layout(binding = 2, std430) readonly buffer R { float r[]; };       // [T][24][16]
+layout(binding = 3, std430) readonly buffer C { float rs[]; };
+layout(binding = 4, std430) writeonly buffer O { float qo[]; };
+layout(binding = 5, std430) writeonly buffer L { float ro[]; };
+layout(binding = 6, std430) readonly buffer U { float tau[]; };     // from element 16 on
+layout(push_constant) uniform P { uint full; float tq, tr; } p;
+void main() {
+    const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, o = (t * 24 + hd) * 128 + l; const float f = p.full != 0 ? tau[16 + t] : 1.0;
+    vec2 v = vec2(q[o] * qs[hd * 128 + l], q[o + 64] * qs[hd * 128 + 64 + l]); v *= p.tq / max(sqrt(subgroupAdd(dot(v, v))), p.tq) * f; qo[o] = v.x; qo[o + 64] = v.y;
+    const float a = l < 16 ? r[(t * 24 + hd) * 16 + l] * rs[hd * 16 + l] : 0.0, z = p.tr / max(sqrt(subgroupAdd(a * a)), p.tr) * f; if (l < 16) ro[(t * 24 + hd) * 16 + l] = a * z;
+}

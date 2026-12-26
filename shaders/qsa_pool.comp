@@ -1,0 +1,20 @@
+// Part 2: every block of 4 tokens completed by this batch gets one pooled key: mean, RMS norm, rotation to the first member.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer R { float r[]; };
+layout(binding = 1, std430) readonly buffer N { float w[]; };
+layout(binding = 2, std430) writeonly buffer K { float16_t pk[]; };  // [block][128]
+layout(binding = 3, std430) readonly buffer U { uint pos, keep, rot0, unused[13], fr[32]; };
+layout(push_constant) uniform P { uint ring, T, rot; float eps, base; } p;
+#include "rope.glsl"
+void main() {
+    const uint b = pos / 4 + gl_WorkGroupID.x, l = gl_SubgroupInvocationID; if (b * 4 + 4 > pos + p.T) return;
+    vec2 v = vec2(0); [[unroll]] for (uint i = 0; i < 4; i++) { const uint o = (b * 4 + i) % p.ring * 128 + l; v += vec2(r[o], r[o + 64]); }
+    v *= 0.25; v *= inversesqrt(subgroupAdd(dot(v, v)) / 128.0 + p.eps) * vec2(w[l], w[64 + l]); v.x = rope(v.x, l, p.rot, rot0 + b * 4);
+    pk[b * 128 + l] = float16_t(v.x); pk[b * 128 + 64 + l] = float16_t(v.y);
+}

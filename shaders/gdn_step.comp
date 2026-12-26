@@ -1,0 +1,43 @@
+// Gated delta net, part 2: per value head and state column  S = e^g S + k * beta (v - k.(e^g S)),  out = S.q / sqrt(128).
+// One subgroup owns COLS columns of one head; x = column group, y = value head.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+const uint COLS = 4;
+layout(binding = 0, std430) readonly buffer X { float x[]; };       // conv output [T][ch]: q | k | v
+layout(binding = 1, std430) buffer S { float st[]; };               // [head][col][row]
+layout(binding = 2, std430) readonly buffer A { float al[]; };      // [T][heads]
+layout(binding = 3, std430) readonly buffer B { float be[]; };      // [T][heads]
+layout(binding = 4, std430) readonly buffer D { float dt[]; };      // [heads]
+layout(binding = 5, std430) readonly buffer E { float sa[]; };      // [heads]
+layout(binding = 6, std430) writeonly buffer O { float o[]; };      // [T][heads*128]
+layout(binding = 7, std430) readonly buffer XP { float xp[]; };     // previous call: conv output, alpha, beta
+layout(binding = 8, std430) readonly buffer AP { float ap[]; };
+layout(binding = 9, std430) readonly buffer BP { float bp[]; };
+layout(binding = 10, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint ch, nk, nv, T, commit, as; } p;    // as = stride of alpha and beta
+float decay(float a, uint hd) { const float sp = a > 0.0 ? a + log(1.0 + exp(-a)) : log(1.0 + exp(a)); return exp(sp * sa[hd]); }
+void main() {
+    const uint c0 = gl_WorkGroupID.x * COLS, hd = gl_WorkGroupID.y, l = gl_SubgroupInvocationID, base = hd * 16384; vec2 s[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; c++) s[c] = vec2(st[base + (c0 + c) * 128 + l], st[base + (c0 + c) * 128 + 64 + l]);
+    for (uint t = 0; t < keep; t++) {                                // replay of accepted tokens: state only
+        const uint ko = t * p.ch + (hd % p.nk + p.nk) * 128, vo = t * p.ch + (2 * p.nk + hd) * 128; const vec2 k = vec2(xp[ko + l], xp[ko + 64 + l]);
+        const float g = decay(ap[t * p.as + hd] + dt[hd], hd), b = 1.0 / (1.0 + exp(-bp[t * p.as + hd]));
+        [[unroll]] for (uint c = 0; c < COLS; c++) { s[c] *= g; const float d = (xp[vo + c0 + c] - subgroupAdd(dot(s[c], k))) * b; s[c] += k * d; }
+    }
+    if (keep > 0 && p.commit == 0) [[unroll]] for (uint c = 0; c < COLS; c++) { st[base + (c0 + c) * 128 + l] = s[c].x; st[base + (c0 + c) * 128 + 64 + l] = s[c].y; }
+    for (uint t = 0; t < p.T; t++) {
+        const uint qo = t * p.ch + (hd % p.nk) * 128, ko = qo + p.nk * 128, vo = t * p.ch + (2 * p.nk + hd) * 128;
+        const vec2 q = vec2(x[qo + l], x[qo + 64 + l]), k = vec2(x[ko + l], x[ko + 64 + l]);
+        const float g = decay(al[t * p.as + hd] + dt[hd], hd), b = 1.0 / (1.0 + exp(-be[t * p.as + hd]));
+        [[unroll]] for (uint c = 0; c < COLS; c++) {
+            s[c] *= g;
+            const float d = (x[vo + c0 + c] - subgroupAdd(dot(s[c], k))) * b;
+            s[c] += k * d;
+            const float r = subgroupAdd(dot(s[c], q)) * 0.08838834764831845;   // 1/sqrt(128)
+            if (l == c) o[(t * p.nv + hd) * 128 + c0 + c] = r;
+        }
+    }
+    if (p.commit != 0) [[unroll]] for (uint c = 0; c < COLS; c++) { st[base + (c0 + c) * 128 + l] = s[c].x; st[base + (c0 + c) * 128 + 64 + l] = s[c].y; }
+}

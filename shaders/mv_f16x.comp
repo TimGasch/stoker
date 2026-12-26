@@ -1,0 +1,28 @@
+// y[t][row] = w[row] . x[t] for half-float matrices whose columns are stored in the order of the prefill input (0 2 4 6 1 3 5 7 in every group of 8);
+// x in fixed point as written by put_block. SPLIT subgroups share the columns. x = 64 rows, y = token.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+layout(constant_id = 0) const uint SPLIT = 8;
+layout(local_size_x_id = 1) in;                      // = 64 * SPLIT
+layout(binding = 0, std430) readonly buffer W { uint w[]; };        // [rows][K] half floats
+layout(binding = 1, std430) readonly buffer X { uint xb[]; };       // [t][block of 32]: 8 dwords high bytes, 8 dwords low bytes
+layout(binding = 2, std430) readonly buffer S { vec2 xs[]; };
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint K, rows; } p;
+shared float acc[64 * SPLIT];
+void main() {
+    const uint l = gl_SubgroupInvocationID, part = gl_SubgroupID, row = gl_WorkGroupID.x * 64 + l, t = gl_WorkGroupID.y, nb = p.K / 32; float s = 0.0;
+    if (row < p.rows) for (uint b = part * nb / SPLIT; b < (part + 1) * nb / SPLIT; b++) {
+        const uint z = t * nb + b; float a = 0.0;
+        [[unroll]] for (uint g = 0; g < 4; g++) {
+            float v[8]; [[unroll]] for (uint i = 0; i < 8; i++) { const uint d = z * 16 + 2 * g + i / 4; const int k = int(8 * (i & 3)); v[i] = float(bitfieldExtract(int(xb[d]), k, 8) * 256 + bitfieldExtract(int(xb[d + 8]), k, 8)); }
+            const uint o = (row * p.K + b * 32 + g * 8) / 2; const vec2 w0 = unpackHalf2x16(w[o]), w1 = unpackHalf2x16(w[o + 1]), w2 = unpackHalf2x16(w[o + 2]), w3 = unpackHalf2x16(w[o + 3]);
+            a += w0.x * v[0] + w0.y * v[2] + w1.x * v[4] + w1.y * v[6] + w2.x * v[1] + w2.y * v[3] + w3.x * v[5] + w3.y * v[7];
+        }
+        s += a * xs[z].x;
+    }
+    acc[part * 64 + l] = s; barrier();
+    if (part == 0 && row < p.rows) { float r = 0.0; [[unroll]] for (uint i = 0; i < SPLIT; i++) r += acc[i * 64 + l]; y[t * p.rows + row] = r; }
+}

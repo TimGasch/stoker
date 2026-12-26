@@ -1,0 +1,21 @@
+// y[t][row] = w[row] . x[t] for unquantised half-float matrices and many tokens, on the matrix cores. x = 64 rows, y = 64 tokens. K a multiple of 16.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 32) in;
+layout(binding = 0, std430) readonly buffer W { float16_t w[]; };   // [rows][K]
+layout(binding = 1, std430) readonly buffer X { float16_t x[]; };   // [T][K]
+layout(binding = 2, std430) writeonly buffer Y { float y[]; };      // [T][rows]
+layout(push_constant) uniform P { uint K, rows; } p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+    const uint r0 = gl_WorkGroupID.x * 64, t0 = gl_WorkGroupID.y * 64; ACC c[16]; [[unroll]] for (uint i = 0; i < 16; i++) c[i] = ACC(0.0);
+    for (uint k = 0; k < p.K; k += 16) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[4]; coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
+        [[unroll]] for (uint i = 0; i < 4; i++) { coopMatLoad(a[i], w, (r0 + 16 * i) * p.K + k, p.K, gl_CooperativeMatrixLayoutRowMajor); coopMatLoad(b[i], x, (t0 + 16 * i) * p.K + k, p.K, gl_CooperativeMatrixLayoutColumnMajor); }
+        [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) c[4 * i + j] = coopMatMulAdd(a[i], b[j], c[4 * i + j]);
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) coopMatStore(c[4 * i + j], y, (t0 + 16 * j) * p.rows + r0 + 16 * i, p.rows, gl_CooperativeMatrixLayoutColumnMajor);
+}

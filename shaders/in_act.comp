@@ -1,0 +1,17 @@
+// Inkling experts: 4 tanh(g / 4) sigmoid(g) * 25 tanh(u / 25), inputs times the scale of the expert; 1152 values and zeros up to 1280 -> matrix input.
+// x = instance. Input rows: 1152 gate, 1152 up.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 40) in;
+layout(binding = 0, std430) readonly buffer Y { float y[]; };       // [inst][2304]
+layout(binding = 1, std430) readonly buffer I { uint id[]; };
+layout(binding = 2, std430) readonly buffer E { float es[]; };
+layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
+layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
+#include "fx.glsl"
+void main() {
+    const uint n = gl_WorkGroupID.x, b = gl_LocalInvocationIndex; const float s = es[id[n]]; float v[32];
+    [[unroll]] for (uint i = 0; i < 32; i++) { v[i] = 0.0; if (b < 36) { const float g = y[n * 2304 + b * 32 + i] * s, u = y[n * 2304 + 1152 + b * 32 + i] * s; v[i] = 4.0 * tanh(g * 0.25) / (1.0 + exp(-g)) * 25.0 * tanh(u * 0.04); } }
+    put_block(n * 40 + b, v);
+}

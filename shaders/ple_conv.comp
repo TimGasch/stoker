@@ -1,0 +1,21 @@
+//! ple_conv
+//! ple_conv_fn -DFN
+// N-gram layer, part 2: res += silu(depthwise causal convolution, kernel 4, dilation 3) over the ring. x = stream, y = token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) buffer R { float res[]; };
+layout(binding = 1, std430) readonly buffer H { float ring[]; };
+layout(binding = 2, std430) readonly buffer W { float w[]; };       // [8192][4], oldest first
+layout(binding = 3, std430) readonly buffer U { uint pos, keep; };
+layout(push_constant) uniform P { uint ring; } p;
+#include "dims.glsl"
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    [[unroll]] for (uint k = 0; k < DN / 256; k++) {
+        const uint c = s * DN + k * 256 + gl_LocalInvocationIndex; float a = 0.0;
+        [[unroll]] for (uint j = 0; j < 4; j++) { const uint back = (3 - j) * 3; if (pos + t >= back) a += w[c * 4 + j] * ring[(pos + t - back) % p.ring * (4 * DN) + c]; }
+        res[t * (4 * DN) + c] += a / (1.0 + exp(-a));
+    }
+}

@@ -1,0 +1,6 @@
+// Soft limit of the logits: x = cap * tanh(x / cap). x = group of 64 values, y = row.
+#version 460
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer L { float x[]; };
+layout(push_constant) uniform P { uint n; float cap; } p;
+void main() { const uint i = gl_GlobalInvocationID.x; if (i < p.n) x[gl_WorkGroupID.y * p.n + i] = p.cap * tanh(x[gl_WorkGroupID.y * p.n + i] / p.cap); }
