@@ -10,7 +10,7 @@
   "qwen4exp":  {"status": "ready", "kv4": true, "shards": 2, "drafts": 1, "sidecar": false, "ctx": 131072, "kv_bits": 4, "usage": "results/qwen4/usage_calib.txt",
                 "not_experts": ["Q8_0", "Q4_0"],
                 "rules": {"embedding_length": [2048], "expert_count": [256], "expert_used_count": [8], "expert_feed_forward_length": [512], "attention.head_count": [16]},
-                "variants": [{"name": "Qwen3.8 Flash Next", "status": "testing", "shards": 3, "drafts": 0, "ctx": 32768, "usage": "results/flash/usage_calib.txt", "exe": "build_fn/stoker.exe", "min_ram_gb": 6,
+                "variants": [{"name": "Qwen3.8 Flash Next", "status": "ready", "shards": 3, "drafts": 0, "ctx": 32768, "usage": "results/flash/usage_calib.txt", "min_ram_gb": 6,
                               "note": "min_ram_gb: experts that fit neither into VRAM nor into RAM are read from the SSD while they are needed; the engine uses more RAM than this if it is free",
                               "not_experts": [], "only_experts": ["IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "Q2_0"],
                               "rules": {"embedding_length": [2560], "expert_count": [512], "expert_used_count": [10], "expert_feed_forward_length": [640], "attention.head_count": [24]}}]},

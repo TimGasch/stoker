@@ -54,12 +54,14 @@ The server listens on `http://127.0.0.1:8080` by default. To download a model, u
 
 | Status | Models |
 | --- | --- |
-| Ran successfully | Qwen4 35B-A3B, Inkling 2 Mini, Qwen3.5 2B and 4B |
-| Ran on **earlier builds only** | Qwen3.5 9B, Qwen3.8 27B, NemoChonk Nano 95B |
-| Experimental | Qwen3.8 Flash Next |
+| Tested on the current build | Qwen4 35B-A3B, Inkling 2 Mini |
+| Tested on **earlier builds only** | Qwen3.5 2B, 4B and 9B, Qwen3.8 27B, NemoChonk Nano 95B |
+| Experimental (tested on the current build) | Qwen3.8 Flash Next |
 | Never run in Stoker | Gemma 4, `qwen35moe` |
 
-Results apply to the [specific model files tested](docs/MODELS.md). Flash Next uses a separate build directory (`build_fn`). Its API and long-context behavior remain unverified. See [family settings](tools/families.json) for the loader rules.
+Flash Next passed the API tests, answered all 20 of 20 test questions correctly, and found the hidden fact in a 10,392-token prompt. Context lengths above 32K are estimates only and have not been tested.
+
+Results apply to the [specific model files tested](docs/MODELS.md). See [family settings](tools/families.json) for the loader rules.
 
 ## Performance
 
