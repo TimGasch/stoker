@@ -10,7 +10,7 @@ enum class Family { Qwen35, Qwen38, Qwen4, Mistral, Gemma, Inkling };
 struct ToolCall { std::string id, name; Json args; std::string raw; };   // raw: arguments as sent, if they came as a string
 //             // args: object
 struct ChatMessage { std::string role, text, reasoning, call_id; bool has_reasoning = false; std::vector<ToolCall> calls; std::vector<std::string> parts; };   // parts: text parts, if the content came as a list
-struct ChatRequest { std::vector<ChatMessage> messages; std::vector<Json> tools; std::string effort = "high"; std::string forced; };   // effort "off" = no thinking; forced: "" free, "*" any tool, else the tool's name
+struct ChatRequest { std::vector<ChatMessage> messages; std::vector<Json> tools; std::string effort = "high"; std::string forced; std::vector<std::string> images; };   // images: file bytes, in order; their places in the text are byte 3   // effort "off" = no thinking; forced: "" free, "*" any tool, else the tool's name
 using Ranges = std::vector<std::pair<size_t, size_t>>;
 struct ChatPrompt { std::string text, tail; Ranges foreign; };    // foreign: parts of text that came with the request; control tokens written there are ordinary text
                                                                //                    // tail = answer header, not part of later turns

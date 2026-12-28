@@ -39,6 +39,7 @@ src/lm.hpp      interface of a model family
 src/model.*     qwen35: gated delta net + attention, dense
 src/qwen4.*     qwen4exp: hyper-connections, delta net, sparse attention, 256 experts, n-gram table
 src/session.*   text in, text out; prefix snapshots; state files
+src/image.*, src/vision.*   picture files and the vision encoder (shaders/vit_*)
 src/chat.*      chat formats with tools, parser for reasoning, text and tool calls
 src/tokenizer.*, sampler.*, json.*
 shaders/        kernels: mv_* matvec for 1-8 columns, mm_* matrix cores, attention, delta net, experts
@@ -62,6 +63,14 @@ The draft block of Qwen4 has a moving window of 8192 cells instead of a cache ov
 - 9B: prefill attention as matrix products over slices of 1024 positions with a running softmax. Subgroups share inputs in local memory, because the L2 cache was the limit.
 - Rotation angles from an integer product with a frequency made in double precision; 32-bit floats are off by up to 0.1 rad at one million positions (calculation).
 - State files with everything needed to continue; the n-gram table's pages are handed back to Windows regularly.
+
+## Images (Qwen4 35B)
+- The mmproj GGUF is run by the engine itself: decode (Windows Imaging Component), resize as Pillow's bicubic does, 16x16 patches, 27 encoder blocks and the merger on the GPU. Weights in F16; one submission per block.
+- The result takes the place of the token embeddings of the `<|image_pad|>` cells. Positions are three-dimensional (time, row, column, interleaved over the rotary frequencies as in llama.cpp); behind a picture the position lags the cell, which the rotary shaders get as a few words of their control block. Without a picture all of them are zero.
+- The draft block is not fed during picture cells; its window starts anew behind them.
+- The snapshots know a picture by the hash of its file, so another picture never counts as the same start.
+- Not for them: Flash Next, the dense Qwen models, deepstack projectors, state files and saved sessions of conversations with pictures. There the launcher uses llama.cpp or the engine says so.
+- `tests/test_vision.py` compares the encoder with a numpy computation from the same file; `tests/test_image_marks.py` checks that no text of a request becomes picture tokens.
 
 ## Not built
 Several users at once, state files for the 9B, DFlash drafter, other model families, weights read from NVMe during inference.

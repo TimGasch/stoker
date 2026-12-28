@@ -1,5 +1,6 @@
 //! moe_act
 //! moe_act_fn -DFN
+//! moe_act_sc -DSC
 // silu(gate) * up per expert instance -> matrix input for the down projection. Input rows: 512 gate, 512 up.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -9,6 +10,11 @@ layout(local_size_x = FFB) in;
 layout(binding = 0, std430) readonly buffer Y { float y[]; };       // [inst][1024]
 layout(binding = 1, std430) writeonly buffer X { uint xb[]; };
 layout(binding = 2, std430) writeonly buffer S { vec2 xs[]; };
+#ifdef SC    // one scale per expert and matrix (NVFP4): x = gate, y = up times down
+layout(binding = 3, std430) readonly buffer I { uint id[]; };      // [inst]
+layout(binding = 4, std430) readonly buffer C { vec4 sc[]; };      // [layer][256]
+layout(push_constant) uniform P { uint first; } p;
+#endif
 #include "fx.glsl"
 #ifdef FN
 void main() {
@@ -19,7 +25,12 @@ void main() {
 #else
 void main() {
     const uint n = gl_WorkGroupID.x, b = gl_LocalInvocationIndex; float v[32];
+#ifdef SC
+    const vec2 f = sc[p.first + id[n]].xy;
+    [[unroll]] for (uint i = 0; i < 32; i++) { const float a = f.x * y[n * 1024 + b * 32 + i]; v[i] = a / (1.0 + exp(-a)) * (f.y * y[n * 1024 + 512 + b * 32 + i]); }
+#else
     [[unroll]] for (uint i = 0; i < 32; i++) { const float a = y[n * 1024 + b * 32 + i]; v[i] = a / (1.0 + exp(-a)) * y[n * 1024 + 512 + b * 32 + i]; }
+#endif
     put_block(n * 16 + b, v);
 }
 #endif

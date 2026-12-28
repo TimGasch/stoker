@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <vector>
 namespace rx {
-enum GType : uint32_t { G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14, G_IQ2_XXS = 16, G_IQ2_XS = 17, G_IQ1_S = 19, G_Q2_K = 10, G_Q3_K = 11, G_IQ3_XXS = 18, G_IQ3_S = 21, G_IQ1_M = 29, G_NVFP4 = 40, G_Q1_0 = 41, G_Q2_0 = 42, G_IQ4_NL = 20, G_IQ2_S = 22, G_IQ4_XS = 23, G_BF16 = 30 };
+enum GType : uint32_t { G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q5_0 = 6, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14, G_IQ2_XXS = 16, G_IQ2_XS = 17, G_IQ1_S = 19, G_Q2_K = 10, G_Q3_K = 11, G_IQ3_XXS = 18, G_IQ3_S = 21, G_IQ1_M = 29, G_NVFP4 = 40, G_Q1_0 = 41, G_Q2_0 = 42, G_IQ4_NL = 20, G_IQ2_S = 22, G_IQ4_XS = 23, G_BF16 = 30 };
 struct Tensor { std::string name; uint32_t type = 0; std::vector<uint64_t> ne; const uint8_t* data = nullptr; uint64_t bytes = 0, off = 0; };   // off: position in the file
 struct Value { uint32_t type = 0; double num = 0; std::string str; std::vector<double> nums; std::vector<std::string> strs; };
 class Gguf {

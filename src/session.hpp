@@ -6,7 +6,7 @@
 #include "tokenizer.hpp"
 #include <functional>
 namespace rx {
-struct GenOpts { uint32_t max_tokens = 512, drafts = 3; SampleOpts sample; std::vector<std::string> stop; bool ignore_eos = false, reuse = true; };   // reuse: start from a snapshot of an earlier prompt if possible
+struct GenOpts { uint32_t max_tokens = 512, drafts = 3; SampleOpts sample; std::vector<std::string> stop; bool ignore_eos = false, reuse = true, lookup = false; std::vector<ImageSpan> images; };   // reuse: start from a snapshot of an earlier prompt if possible
 struct GenStats { uint32_t prompt = 0, reused = 0, generated = 0, steps = 0; double prefill_s = 0, decode_s = 0; const char* finish = "length"; };
 class Session {
 public:
@@ -14,9 +14,15 @@ public:
     // stable = tokens at the start of the prompt that a follow-up request will repeat (0: all but the last); the snapshot is taken there.
     // emit receives complete UTF-8 pieces; returning false cancels.
     GenStats generate(const std::vector<int32_t>& prompt, const GenOpts& o, const std::function<bool(std::string_view)>& emit, size_t stable = 0);
-    // Keeps the longest prompt in a file: read at the start if it is there, written again whenever a prompt has grown by 16384 tokens or more.
+    void clear();
+    void named(bool value) { named_ = value; }
+    bool checkpoint();
+    void adopt();
+    // Optional single-file cache for unnamed prompts.
     void keep_in(const std::string& path);
 private:
+    bool named_ = false;
+    int latest_ = -1;
     std::string file_; size_t stored_ = 0;
     std::unique_ptr<LM> owned_;
 public:

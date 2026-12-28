@@ -1,0 +1,19 @@
+  edit prompt    739  wrote   681   146.4 t/s  1.98 tokens/step  exact False
+  edit prompt    779  wrote   722   149.3 t/s  1.98 tokens/step  exact True
+  edit prompt    775  wrote   713   145.8 t/s  1.96 tokens/step  exact True
+  edit prompt    812  wrote   754   144.6 t/s  1.97 tokens/step  exact True
+base_mtp1 edit: 146.5 t/s over all tokens, harmonic mean 146.5
+  long prompt  55693  wrote   681   121.3 t/s  1.96 tokens/step  exact False
+  long prompt  55733  wrote   722   122.4 t/s  1.95 tokens/step  exact True
+base_mtp1 long: 121.8 t/s over all tokens, harmonic mean 121.8
+  free prompt     33  wrote   256   116.1 t/s  1.73 tokens/step
+  free prompt     39  wrote   256   132.8 t/s  1.68 tokens/step
+  free prompt     40  wrote   256   135.0 t/s  1.73 tokens/step
+  free prompt     37  wrote   256   134.7 t/s  1.70 tokens/step
+  free prompt     48  wrote   256   132.6 t/s  1.67 tokens/step
+  free prompt     55  wrote   256   150.6 t/s  1.93 tokens/step
+  free prompt     39  wrote   256   138.1 t/s  1.75 tokens/step
+  free prompt     34  wrote   256   136.4 t/s  1.72 tokens/step
+  free prompt     36  wrote   256   137.1 t/s  1.71 tokens/step
+  free prompt     39  wrote   256   140.6 t/s  1.77 tokens/step
+base_mtp1 free: 134.9 t/s over all tokens, harmonic mean 134.9

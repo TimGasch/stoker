@@ -1,7 +1,9 @@
 //! embed
 //! embed_q5 -DQ5
 //! embed_q2 -DQ2
+//! embed_q20 -DQ20
 //! embed_bf -DBF
+//! embed_q8 -DQ8
 // Token embeddings: rows below NSUB are expanded on the GPU from the raw GGUF Q4_K table, others come expanded from the CPU.
 #version 460
 #extension GL_EXT_control_flow_attributes : enable
@@ -18,6 +20,20 @@ void main() {
     if (id >= p.nsub) { [[unroll]] for (uint i = 0; i < 32; i++) h[o + i] = c[(p.src + t) * p.n + b * 32 + i]; return; }
 #if defined(BF)                                        // BF16: the upper half of a float
     [[unroll]] for (uint i = 0; i < 32; i++) { const uint z = id * p.n + b * 32 + i; h[o + i] = uintBitsToFloat(((e[z >> 1] >> (16 * (z & 1))) & 0xffffu) << 16); }
+#elif defined(Q8)
+    // Q8_0: one FP16 scale and 32 signed bytes per 32 values.
+    const uint off = (id * (p.n / 32) + b) * 34;
+    const float d = unpackHalf2x16(e[off / 4])[(off / 2) & 1];
+    [[unroll]] for (uint i = 0; i < 32; i++) h[o + i] = d * float(bitfieldExtract(int(by(0, off + 2 + i)), 0, 8));
+#elif defined(Q20)
+    // Q2_0: one FP16 scale and 16 bytes of packed codes per 64 values.
+    const uint off = (id * (p.n / 64) + b / 2) * 18;
+    const float d = unpackHalf2x16(e[off / 4])[(off / 2) & 1];
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const uint q = by(0, off + 2 + 8 * (b & 1) + j);
+        [[unroll]] for (uint i = 0; i < 4; ++i)
+            h[o + j * 4 + i] = d * float(int((q >> (2 * i)) & 3u) - 1);
+    }
 #elif defined(Q2)                                              // 21 dwords per 256 weights: 16 scale + min bytes, 64 bytes of codes in 4 planes, d, dmin
     const uint w = (id * (p.n / 256) + b / 8) * 21, j = b & 7; const vec2 d = unpackHalf2x16(e[w + 20]);
     [[unroll]] for (uint i = 0; i < 32; i++) { const uint s = by(w, 2 * j + i / 16); h[o + i] = d.x * float(s & 15u) * float((by(w + 4 + (j / 4) * 8, i) >> (2 * (j & 3))) & 3u) - d.y * float(s >> 4); }

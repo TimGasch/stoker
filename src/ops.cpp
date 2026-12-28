@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
-#include <thread>
+#include <array>
+#include <execution>
+#include <exception>
 namespace rx {
 bool low_bits() { static const bool b = std::getenv("RX_HI8") != nullptr; return b; }   // 8-bit activations for the formats with code books
 const Buffer* Ops::book(uint32_t type, bool expert) {
@@ -18,6 +20,43 @@ const Kernel& Ops::get(const std::string& n, const KernelOpts& o) {
     auto i = k_.find(key); if (i == k_.end()) i = k_.emplace(key, d.kernel(n, o)).first; return i->second;
 }
 static bool plain(uint32_t t) { return t == G_BF16 || t == G_F16; }
+// Pack straight into the reusable host buffer. Each lane owns complete tiles.
+void upload_tiles(Device& d, const Tensor& t, const Buffer& dst, uint64_t tb) {
+    if (d.dry) return;
+    const auto& stage = d.staging();
+    const uint64_t tiles = (t.ne[1] + 63) / 64;
+    const uint64_t chunk = std::max<uint64_t>(1, stage.size / tb);
+    std::vector<uint32_t> large;
+    if (tb > stage.size) large.resize(tb / 4);
+    auto* out = large.empty() ? static_cast<uint32_t*>(stage.map) : large.data();
+    constexpr std::array<unsigned, 6> lanes{0, 1, 2, 3, 4, 5};
+    for (uint64_t i = 0; i < tiles; i += chunk) {
+        const auto count = std::min(chunk, tiles - i);
+        const auto pack = [&](uint64_t j) {
+            const auto row = (i + j) * 64;
+            tile_pack_wide(t.type, t.data, row, std::min<uint64_t>(64, t.ne[1] - row),
+                           t.ne[0], out + j * tb / 4);
+        };
+        if (count < 4) {
+            for (uint64_t j = 0; j < count; ++j) pack(j);
+        } else {
+            std::array<std::exception_ptr, lanes.size()> errors{};
+            std::for_each(std::execution::par, lanes.begin(), lanes.end(), [&](unsigned w) {
+                try {
+                    for (auto j = count * w / lanes.size(); j < count * (w + 1) / lanes.size(); ++j) pack(j);
+                } catch (...) { errors[w] = std::current_exception(); }
+            });
+            for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        }
+        if (large.empty()) {
+            d.begin();
+            d.copy(stage, dst, count * tb, 0, i * tb);
+            d.submit();
+        } else {
+            d.upload(dst, out, count * tb, i * tb);
+        }
+    }
+}
 Mat Ops::load(const Tensor& t, uint64_t& bytes) {
     if (plain(t.type)) {                                         // half floats, columns in the order of the prefill input
         Mat m; m.cols = uint32_t(t.ne[0]); m.rows = uint32_t(t.ne[1]); m.type = G_BF16; if (m.cols % 256 || m.rows % 64) throw std::runtime_error(t.name + ": shape not supported without quantisation");
@@ -26,15 +65,10 @@ Mat Ops::load(const Tensor& t, uint64_t& bytes) {
         for (uint32_t r = 0; r < m.rows; r++) { dequant_row(t.type, t.data + r * rb, f.data(), m.cols); for (uint32_t c = 0; c < m.cols; c++) h[uint64_t(r) * m.cols + c] = f32_to_f16(f[(c & ~7u) + O[c & 7]]); }
         m.b = d.alloc(h.size() * 2, Mem::Device); d.upload(m.b, h.data(), h.size() * 2); bytes += m.b.size; return m;
     }
-    Mat m; m.cols = uint32_t(pad_cols(t.ne[0])); m.rows = uint32_t(t.ne[1]); m.type = t.type; const TileFmt* f = tile_format(t.type); if (f) book(t.type);                    // uploads must not happen while commands are being recorded
+    Mat m; m.cols = uint32_t(pad_cols(t.ne[0])); m.rows = uint32_t(t.ne[1]); m.type = t.type == G_Q5_0 ? G_Q8_0 : t.type; const TileFmt* f = tile_format(m.type); if (f) book(m.type);                    // uploads must not happen while commands are being recorded
     if (!f) throw std::runtime_error(t.name + ": quantisation type " + std::to_string(t.type) + " is not supported yet"); if (t.ne[0] % 32) throw std::runtime_error(t.name + ": row length is not a multiple of 32");
     const uint64_t tiles = (m.rows + 63) / 64, tb = f->bytes * 64 * (m.cols / 256); m.b = d.alloc(tb * tiles, Mem::Device); bytes += m.b.size; if (d.dry) return m;
-    const uint64_t chunk = std::max<uint64_t>(1, (16u << 20) / tb); std::vector<uint32_t> tmp(chunk * tb / 4);
-    for (uint64_t i = 0; i < tiles; i += chunk) {
-        const uint64_t c = std::min(chunk, tiles - i); const uint32_t n = uint32_t(std::min<uint64_t>(4, c)); std::vector<std::thread> th;
-        for (uint32_t w = 0; w < n; w++) th.emplace_back([&, w] { for (uint64_t j = w; j < c; j += n) tile_pack_wide(t.type, t.data, (i + j) * 64, std::min<uint64_t>(64, m.rows - (i + j) * 64), t.ne[0], tmp.data() + j * tb / 4); });
-        for (auto& x : th) x.join(); d.upload(m.b, tmp.data(), c * tb, i * tb);
-    }
+    upload_tiles(d, t, m.b, tb);
     return m;
 }
 static std::vector<float> floats(const Tensor& t) { uint64_t k = 1; for (auto e : t.ne) k *= e; std::vector<float> v(k); dequant_row(t.type, t.data, v.data(), k); return v; }

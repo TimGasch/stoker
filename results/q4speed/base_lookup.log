@@ -1,0 +1,19 @@
+  edit prompt    739  wrote   681   268.6 t/s  5.53 tokens/step  exact False
+  edit prompt    779  wrote   722   269.1 t/s  4.97 tokens/step  exact True
+  edit prompt    775  wrote   713   312.5 t/s  6.47 tokens/step  exact True
+  edit prompt    812  wrote   754   313.6 t/s  6.66 tokens/step  exact True
+base_lookup edit: 289.8 t/s over all tokens, harmonic mean 289.3
+  long prompt  55693  wrote   681   238.0 t/s  5.53 tokens/step  exact False
+  long prompt  55733  wrote   722   232.7 t/s  5.01 tokens/step  exact True
+base_lookup long: 235.2 t/s over all tokens, harmonic mean 235.3
+  free prompt     33  wrote   256    95.3 t/s  1.00 tokens/step
+  free prompt     39  wrote   256   104.0 t/s  1.05 tokens/step
+  free prompt     40  wrote   256   102.7 t/s  1.00 tokens/step
+  free prompt     37  wrote   256   103.0 t/s  1.00 tokens/step
+  free prompt     48  wrote   256   117.2 t/s  1.23 tokens/step
+  free prompt     55  wrote   256   109.3 t/s  1.16 tokens/step
+  free prompt     39  wrote   256   104.5 t/s  1.05 tokens/step
+  free prompt     34  wrote   256   104.0 t/s  1.02 tokens/step
+  free prompt     36  wrote   256   105.1 t/s  1.03 tokens/step
+  free prompt     39  wrote   256   106.7 t/s  1.05 tokens/step
+base_lookup free: 104.9 t/s over all tokens, harmonic mean 104.9

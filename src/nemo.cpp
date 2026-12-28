@@ -46,6 +46,17 @@ Nemo::Nemo(Device& d, const ModelOpts& o) : d_(d), ops_(d), f_(o.path), ex_(d) {
     for (auto& b : B) *b.b = dev(b.n); em_ = d_.alloc(T * N * 4, Mem::DeviceMapped); ctl_ = d_.alloc(256, Mem::DeviceMapped); std::memset(ctl_.map, 0, 256); logits_ = d_.alloc(uint64_t(TMAX) * vocab * 4, Mem::HostRead); ids_ = d_.alloc(256, Mem::HostRead);
     if (!o.usage.empty()) { std::ifstream u(o.usage); double x; while (u >> x) E.use.push_back(x); }
     static const double total = std::getenv("RX_VRAM_TOTAL") ? std::min(12.2, atof(std::getenv("RX_VRAM_TOTAL"))) * 1e9 : 11.8e9; E.room = std::min(double(d_.vram_budget()) - 1.6e9, total - double(d_.allocated())); if (o.vram_gb > 0) E.room = std::min(E.room, o.vram_gb * 1e9);
+    // Bring both contiguous tensor slices into the file cache before the six
+    // packing tasks would otherwise interleave random faults on a hard disk.
+    E.prefetch = [&](uint32_t m, uint32_t first, uint32_t count) {
+        const std::string p = "blk." + std::to_string(ml[m]) + ".ffn_";
+        const auto range = [&](const Tensor& t) {
+            const size_t stride = t.bytes / EX;
+            return WIN32_MEMORY_RANGE_ENTRY{const_cast<uint8_t*>(t.data + first * stride), count * stride};
+        };
+        WIN32_MEMORY_RANGE_ENTRY ranges[]{range(f_.get(p + "up_exps.weight")), range(f_.get(p + "down_exps.weight"))};
+        PrefetchVirtualMemory(GetCurrentProcess(), 2, ranges, 0);
+    };
     E.pack = [&](uint32_t m, uint32_t e, uint32_t* dst) {
         const Layer& l = L_[ml[m]]; const std::string p = "blk." + std::to_string(ml[m]) + ".ffn_"; const Tensor &u = f_.get(p + "up_exps.weight"), &dn = f_.get(p + "down_exps.weight"); const uint64_t ur = row_bytes(u.type, LAT), dr = row_bytes(dn.type, FF);
         for (uint32_t t = 0; t < 64; t++) tile_pack(u.type, u.data + uint64_t(e) * FF * ur, uint64_t(t) * 64, 64, LAT, dst + tile_format(u.type)->bytes * 64 * 3 / 4 * t); for (uint32_t t = 0; t < 12; t++) tile_pack(dn.type, dn.data + uint64_t(e) * LAT * dr, uint64_t(t) * 64, 64, FF, dst + l.ub / 4 + tile_format(dn.type)->bytes * 64 * 16 / 4 * t);

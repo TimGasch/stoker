@@ -8,7 +8,7 @@ layout(local_size_x = 64) in;
 layout(binding = 0, std430) readonly buffer I { float a[]; };       // [T][4][128]
 layout(binding = 1, std430) readonly buffer N { float w[]; };
 layout(binding = 2, std430) writeonly buffer O { float q[]; };
-layout(binding = 3, std430) readonly buffer U { uint pos, keep, rot0, unused[13], fr[32]; };   // rot0: position of cell 0 (draft block)
+layout(binding = 3, std430) readonly buffer U { uint pos, keep, rot0, img_first, img_n, img_w, img_p0, delta0, delta1, h_end, w_end, unused[5], fr[32]; };   // rot0: position of cell 0 (draft block)
 layout(binding = 4, std430) writeonly buffer H { float16_t qh[]; };   // same as f16 for the matrix path
 layout(push_constant) uniform P { uint rot; float eps, base; } p;
 #include "rope.glsl"

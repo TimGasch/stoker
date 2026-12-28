@@ -11,6 +11,7 @@ layout(binding = 3, std430) writeonly buffer X { uint xb[]; };
 layout(binding = 4, std430) writeonly buffer S { vec2 xs[]; };
 layout(constant_id = 0) const uint SIG = 0;          // gate function: 0 silu (Qwen 3.5), 1 sigmoid (Qwen 4)
 layout(push_constant) uniform P { uint nv; float eps; uint zs, zo; } p;   // z: values per token, first value
+layout(constant_id = 1) const uint GROUPS = 0;
 shared float part[4];
 #include "fx.glsl"
 void main() {
@@ -19,5 +20,11 @@ void main() {
     part[b] = s; barrier();
     s = inversesqrt((part[0] + part[1] + part[2] + part[3]) / 128.0 + p.eps);
     [[unroll]] for (uint i = 0; i < 32; i++) { const float g = z[gl_WorkGroupID.y * p.zs + p.zo + gl_WorkGroupID.x * 128 + b * 32 + i]; v[i] *= s * w[b * 32 + i] * (SIG != 0 ? 1.0 : g) / (1.0 + exp(-g)); }
-    put_block(o / 32, v);
+    uint block = o / 32;
+    if (GROUPS != 0) {
+        uint head = gl_WorkGroupID.x;
+        uint grouped = (head % GROUPS) * (p.nv / GROUPS) + head / GROUPS;
+        block = (gl_WorkGroupID.y * p.nv + grouped) * 4 + b;
+    }
+    put_block(block, v);
 }

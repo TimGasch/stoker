@@ -5,12 +5,34 @@
 namespace rx {
 namespace {
 std::string trim(const std::string& s) { const char* w = " \t\r\n\f\v"; const size_t a = s.find_first_not_of(w); return a == std::string::npos ? "" : s.substr(a, s.find_last_not_of(w) - a + 1); }
-std::string content(const Json* c) {
-    if (!c || c->kind == Json::Null) return ""; if (c->kind == Json::Str) return c->s; if (c->kind != Json::Arr) throw std::runtime_error("content must be a string or a list of parts");
-    std::string t; for (auto& p : c->a) { if (p.kind == Json::Str) { t += p.s; continue; } if (p.str("type") != "text") throw std::runtime_error("only text content is supported"); t += p.str("text"); } return t;
+// Payload of a data URL "data:image/...;base64,...". Nothing is ever fetched from the network or the disk.
+std::string data_url(const std::string& url) {
+    const size_t comma = url.find(','); if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos) throw std::runtime_error("image_url must be a base64 data URL");
+    std::string out; out.reserve((url.size() - comma) / 4 * 3); uint32_t acc = 0; int bits = 0;
+    for (size_t i = comma + 1; i < url.size(); i++) {
+        const char c = url[i]; if (c == '=') break; if (c == '\r' || c == '\n') continue;
+        const int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+        if (v < 0) throw std::runtime_error("image_url holds invalid base64");
+        acc = acc << 6 | uint32_t(v); bits += 6; if (bits >= 8) { bits -= 8; out += char(acc >> bits & 255); }
+    }
+    if (out.empty()) throw std::runtime_error("image_url is empty");
+    return out;
+}
+std::string content(const Json* c, std::vector<std::string>& images) {
+    const auto plain = [](std::string s) { s.erase(std::remove(s.begin(), s.end(), '\3'), s.end()); return s; };
+    if (!c || c->kind == Json::Null) return ""; if (c->kind == Json::Str) return plain(c->s); if (c->kind != Json::Arr) throw std::runtime_error("content must be a string or a list of parts");
+    std::string t; for (auto& p : c->a) {
+        if (p.kind == Json::Str) { t += plain(p.s); continue; }
+        if (p.str("type") == "text") { t += plain(p.str("text")); continue; }
+        if (p.str("type") != "image_url") throw std::runtime_error("only text and image_url content is supported");
+        const Json* u = p.get("image_url"); if (!u) throw std::runtime_error("image_url is missing");
+        images.push_back(data_url(u->kind == Json::Str ? u->s : u->str("url"))); t += '\3';
+        if (images.size() > 8) throw std::runtime_error("at most 8 images in a conversation");
+    }
+    return t;
 }
 // Marks text of the request between the bytes 1 and 2 (removed from the text itself) until render() has turned the marks into ranges.
-std::string foreign(std::string s) { s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == 1 || c == 2; }), s.end()); return '\1' + s + '\2'; }
+std::string foreign(std::string s) { s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == 1 || c == 2 || c == 3; }), s.end()); return '\1' + s + '\2'; }
 std::string value(const Json& v) { return foreign(v.kind == Json::Str ? v.s : v.dump()); }
 std::string calls_text(const std::vector<ToolCall>& calls, const char* between) {
     std::string s; bool first = true;
@@ -33,7 +55,7 @@ ChatRequest chat_request(const Json& j, bool think) {
     if (!think || !r.forced.empty()) r.effort = "off";            // a forced call starts at once
     for (auto& e : m->a) {
         ChatMessage x; x.role = e.str("role"); if (x.role == "developer") x.role = "system"; if (x.role != "system" && x.role != "user" && x.role != "assistant" && x.role != "tool") throw std::runtime_error("role '" + x.role + "' is not supported");
-        x.text = content(e.get("content")); if (auto c = e.get("content"); c && c->kind == Json::Arr) for (auto& q : c->a) x.parts.push_back(q.kind == Json::Str ? q.s : q.str("text")); x.call_id = e.str("tool_call_id"); for (const char* k : {"reasoning", "reasoning_content"}) if (auto q = e.get(k); q && q->kind == Json::Str) { x.reasoning = q->s; x.has_reasoning = true; }
+        x.text = content(e.get("content"), r.images); if (auto c = e.get("content"); c && c->kind == Json::Arr) for (auto& q : c->a) x.parts.push_back(q.kind == Json::Str ? q.s : q.str("text")); x.call_id = e.str("tool_call_id"); for (const char* k : {"reasoning", "reasoning_content"}) if (auto q = e.get(k); q && q->kind == Json::Str) { x.reasoning = q->s; x.has_reasoning = true; }
         if (auto c = e.get("tool_calls")) for (auto& t : c->a) {
             const Json& f = function_of(t); ToolCall k; k.id = t.str("id"); k.name = f.str("name"); k.args.kind = Json::Obj;
             if (auto a = f.get("arguments")) { if (a->kind == Json::Obj) k.args = *a; else if (a->kind == Json::Str && !trim(a->s).empty()) { k.raw = a->s; k.args = Json::parse(a->s); if (k.args.kind != Json::Obj) throw std::runtime_error("tool call arguments must be a JSON object"); } }
@@ -42,6 +64,12 @@ ChatRequest chat_request(const Json& j, bool think) {
         r.messages.push_back(std::move(x));
     }
     return r;
+}
+// Like foreign(), but the places of pictures (byte 3, set by content() only) stay, outside the request's text.
+static std::string shown(const std::string& text) {
+    std::string s; size_t from = 0;
+    for (size_t at; (at = text.find('\3', from)) != std::string::npos; from = at + 1) s += foreign(text.substr(from, at - from)) + '\3';
+    return s + foreign(text.substr(from));
 }
 static ChatPrompt render4(const ChatRequest& r) {
     std::string s = "<|im_start|>system\nReasoning effort is set to " + r.effort + ".";
@@ -55,9 +83,9 @@ static ChatPrompt render4(const ChatRequest& r) {
         if (m.role == "tool") {                                   // results in the order of the calls, if all of them can be matched
             size_t e = i; while (e < r.messages.size() && r.messages[e].role == "tool") e++; std::vector<std::pair<size_t, size_t>> o; bool all = true;
             for (size_t k = i; k < e; k++) { const auto& c = r.messages[k].call_id; const size_t p = size_t(std::find(ids.begin(), ids.end(), c) - ids.begin()); all &= !c.empty() && p < ids.size(); o.push_back({p, k}); }
-            if (all) std::stable_sort(o.begin(), o.end(), [](auto& a, auto& b) { return a.first < b.first; }); for (auto& p : o) s += "<|im_start|>tool\n" + foreign(r.messages[p.second].text) + "\n<|im_end|>\n"; i = e - 1; continue;
+            if (all) std::stable_sort(o.begin(), o.end(), [](auto& a, auto& b) { return a.first < b.first; }); for (auto& p : o) s += "<|im_start|>tool\n" + shown(r.messages[p.second].text) + "\n<|im_end|>\n"; i = e - 1; continue;
         }
-        if (m.role != "assistant") { s += "<|im_start|>" + m.role + "\n" + foreign(m.text) + "<|im_end|>\n"; continue; }
+        if (m.role != "assistant") { s += "<|im_start|>" + m.role + "\n" + shown(m.text) + "<|im_end|>\n"; continue; }
         ids.clear(); for (auto& c : m.calls) if (!c.id.empty()) ids.push_back(c.id);
         s += "<|im_start|>assistant\n<think>" + foreign(trim(m.reasoning)) + "</think>" + foreign(trim(m.text)) + calls_text(m.calls, "") + "<|im_end|>\n";
     }
@@ -185,7 +213,12 @@ static ChatPrompt render_inkling(const ChatRequest& r) {
 Family chat_family(const std::string& a, const std::string& tpl) { if (a.rfind("inkling2", 0) == 0) return Family::Inkling; if (a == "gemma4") return Family::Gemma; const bool own4 = a.rfind("qwen4", 0) == 0 && tpl.find("ONLY reply in the following format") == std::string::npos;   // Qwen3.8 Flash Next has the architecture of Qwen 4 and the chat format of Qwen 3.8
     if (!own4 && (a.rfind("qwen35", 0) == 0 || a.rfind("qwen4", 0) == 0) && tpl.find("Reasoning effort is set to") != std::string::npos) return Family::Qwen38; return a == "nemochonk" ? Family::Mistral : a.rfind("qwen4", 0) == 0 ? Family::Qwen4 : Family::Qwen35; }
 ChatPrompt render(const ChatRequest& r, Family f) {
-    ChatPrompt p = f == Family::Inkling ? render_inkling(r) : f == Family::Gemma ? render_gemma(r) : f == Family::Mistral ? render_mistral(r) : f == Family::Qwen4 ? render4(r) : render35(r, f == Family::Qwen38); std::string t; for (char c : p.text) { if (c == 1) p.foreign.push_back({t.size(), t.size()}); else if (c == 2) p.foreign.back().second = t.size(); else t += c; } p.text = std::move(t);
+    ChatPrompt p = f == Family::Inkling ? render_inkling(r) : f == Family::Gemma ? render_gemma(r) : f == Family::Mistral ? render_mistral(r) : f == Family::Qwen4 ? render4(r) : render35(r, f == Family::Qwen38); std::string t; for (char c : p.text) {
+        if (c == 1) p.foreign.push_back({t.size(), t.size()});
+        else if (c == 2) p.foreign.back().second = t.size();
+        else if (c == 3) t += "<|vision_start|><|image_pad|><|vision_end|>";   // a picture: control tokens of its own
+        else t += c;
+    } p.text = std::move(t);
     if (!r.forced.empty() && f != Family::Mistral && f != Family::Gemma && f != Family::Inkling) p.tail += "<tool_call>\n" + (r.forced == "*" ? "" : "<function=" + r.forced + ">\n"); return p; }
 
 bool AnswerParser::out(Kind k, std::string t) {

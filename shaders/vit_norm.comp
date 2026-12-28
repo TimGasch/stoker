@@ -1,0 +1,17 @@
+// Vision encoder: layer norm of each token. One workgroup per token.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer X { float x[]; };
+layout(binding = 1, std430) readonly buffer W { float w[]; };
+layout(binding = 2, std430) readonly buffer B { float b[]; };
+layout(binding = 3, std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint dim; float eps; } p;
+void main() {
+    const uint l = gl_SubgroupInvocationID, o = gl_WorkGroupID.x * p.dim;
+    float s = 0.0; for (uint i = l; i < p.dim; i += 64) s += x[o + i];
+    const float mean = subgroupAdd(s) / float(p.dim);
+    float q = 0.0; for (uint i = l; i < p.dim; i += 64) { const float d = x[o + i] - mean; q += d * d; }
+    const float inv = inversesqrt(subgroupAdd(q) / float(p.dim) + p.eps);
+    for (uint i = l; i < p.dim; i += 64) y[o + i] = (x[o + i] - mean) * inv * w[i] + b[i];
+}

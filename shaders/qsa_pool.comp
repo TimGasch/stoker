@@ -9,7 +9,7 @@ layout(local_size_x = 64) in;
 layout(binding = 0, std430) readonly buffer R { float r[]; };
 layout(binding = 1, std430) readonly buffer N { float w[]; };
 layout(binding = 2, std430) writeonly buffer K { float16_t pk[]; };  // [block][128]
-layout(binding = 3, std430) readonly buffer U { uint pos, keep, rot0, unused[13], fr[32]; };
+layout(binding = 3, std430) readonly buffer U { uint pos, keep, rot0, img_first, img_n, img_w, img_p0, delta0, delta1, h_end, w_end, unused[5], fr[32]; };
 layout(push_constant) uniform P { uint ring, T, rot; float eps, base; } p;
 #include "rope.glsl"
 void main() {

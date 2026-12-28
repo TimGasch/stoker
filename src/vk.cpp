@@ -336,11 +336,14 @@ double Device::run(VkCommandBuffer cb) {
     return t;
 }
 
+const Buffer& Device::staging() {
+    if (!staging_.h) staging_ = alloc(16u << 20, Mem::HostRead);
+    return staging_;
+}
 void Device::upload(const Buffer& dst, const void* data, VkDeviceSize size, VkDeviceSize off) {
     if (dry) return;
     if (dst.map) { std::memcpy(static_cast<char*>(dst.map) + off, data, size); return; }
-    const VkDeviceSize S = 16u << 20;
-    if (!staging_.h) staging_ = alloc(S, Mem::HostRead);
+    const VkDeviceSize S = staging().size;
     for (VkDeviceSize o = 0; o < size; o += S) {
         VkDeviceSize n = std::min(S, size - o);
         std::memcpy(staging_.map, static_cast<const char*>(data) + o, n);
@@ -349,8 +352,7 @@ void Device::upload(const Buffer& dst, const void* data, VkDeviceSize size, VkDe
 }
 void Device::download(const Buffer& src, void* data, VkDeviceSize size, VkDeviceSize off) {
     if (src.map) { std::memcpy(data, static_cast<char*>(src.map) + off, size); return; }
-    const VkDeviceSize S = 16u << 20;
-    if (!staging_.h) staging_ = alloc(S, Mem::HostRead);
+    const VkDeviceSize S = staging().size;
     for (VkDeviceSize o = 0; o < size; o += S) {
         VkDeviceSize n = std::min(S, size - o);
         begin(); copy(src, staging_, n, off + o, 0); submit();

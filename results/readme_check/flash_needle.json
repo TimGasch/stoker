@@ -1,0 +1,11 @@
+{
+ "prompt_tokens": 9979,
+ "found": [
+  "Lisbon",
+  "Oslo",
+  "Nairobi",
+  "Quito",
+  "Hanoi"
+ ],
+ "answer": "Lisbon: 727920\nOslo: 159989\nNairobi: 902210\nQuito: 329714\nHanoi: 645944"
+}

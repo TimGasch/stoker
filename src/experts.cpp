@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <execution>
+#include <array>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -18,7 +20,7 @@ Experts::~Experts() {
     if (running_) d_.copy_done(ticket_, true);
     if (std::getenv("RX_STATS") && uses) std::fprintf(stderr, "experts: %.2f %% of uses in VRAM (small passes), %llu exchanges\n", 100.0 * double(hits) / double(uses), (unsigned long long)moves);
     if (std::getenv("RX_STATS") && rd_) std::fprintf(stderr, "disk: %llu of %llu uses of experts outside VRAM and RAM were read, %.2f GB in %.2f s, %llu experts moved into RAM\n", (unsigned long long)dread_, (unsigned long long)dneed_, double(rd_->bytes) / 1e9, rd_->seconds, (unsigned long long)lifts_);
-    for (Buffer* b : {&ring_, &stage_}) d_.free(*b); for (auto* v : {&vram_, &host_}) for (auto& b : *v) d_.free(b); for (Buffer* b : {&scratch_, &table, &table2, &use, &usec}) d_.free(*b);
+    d_.free(ring_); for (auto* v : {&vram_, &host_}) for (auto& b : *v) d_.free(b); for (Buffer* b : {&scratch_, &table, &table2, &use, &usec}) d_.free(*b);
 }
 void Experts::load(const Spec& s) {
     sp_ = s; size_ = s.size; nl_ = uint32_t(size_.size()); per_ = s.per; areas_ = s.areas; fixed_ = s.fixed; const uint32_t n = nl_ * per_; slot_ = *std::max_element(size_.begin(), size_.end()); static constexpr uint64_t CH = 128ull << 20;
@@ -35,15 +37,70 @@ void Experts::load(const Spec& s) {
     for (auto& [z, c] : cls) for (int dev = 1; dev >= 0; dev--) { auto& v = dev ? c.first : c.second; if (!dev) std::sort(v.begin(), v.end()); const size_t per = CH / z; for (size_t k = 0; k < v.size(); k++) { auto& L = dev ? vram_ : host_; if (k % per == 0) L.push_back(d_.alloc(std::min(per, v.size() - k) * z, dev ? Mem::Device : Mem::HostRead)); place_[v[k]] = {dev != 0, uint32_t(L.size() - 1), (k % per) * z}; } }
     uint32_t mc = 0; uint64_t need = 0; for (uint32_t l = 0; l < nl_; l++) { need = std::max(need, (ncold_[l] + per_ / 32) * size_[l]); mc = std::max(mc, ncold_[l]); } scap_ = (need + slot_ - 1) / slot_ * slot_; scratch_ = d_.alloc(areas_ * scap_, Mem::Device); dups_.assign(areas_ * scap_ / slot_, -1);
     if (ndisk_) {                                                // slots for experts read from the disk, and two staging areas for prefill
-        if (areas_ != 2) throw std::runtime_error("experts on the disk need two scratch areas"); rslots_ = 256; ring_ = d_.alloc(uint64_t(rslots_) * slot_, Mem::HostRead); rown_.assign(rslots_, -1); rage_.assign(rslots_, 0); if (!d_.dry) rd_ = std::make_unique<DiskReader>(8);
-        ndl_.assign(nl_, 0); for (uint32_t l = 0; l < nl_; l++) { for (uint32_t e = 0; e < per_; e++) ndl_[l] += place_[l * per_ + e].disk; stcap_ = std::max(stcap_, (ndl_[l] + per_ / 16) * size_[l]); } stage_ = d_.alloc(2 * stcap_, Mem::HostRead);
+        if (areas_ != 2) throw std::runtime_error("experts on the disk need two scratch areas");
+        if (!d_.dry) rd_ = std::make_unique<DiskReader>(8);
+        ndl_.assign(nl_, 0); for (uint32_t l = 0; l < nl_; l++) { for (uint32_t e = 0; e < per_; e++) ndl_[l] += place_[l * per_ + e].disk; stcap_ = std::max(stcap_, (ndl_[l] + per_ / 16) * size_[l]); }
+        // The prefill copy buffers are idle throughout decoding. Give those
+        // bytes to the disk cache until the next large pass starts.
+        rslots_ = PERSISTENT_SLOTS + uint32_t(2 * stcap_ / slot_);
+        ring_ = d_.alloc(PERSISTENT_SLOTS * slot_ + 2 * stcap_, Mem::HostRead);
+        rown_.assign(rslots_, -1);
+        rage_.assign(rslots_, 0);
     }
-    // pack with several threads, upload in order; the pages of the model file are handed back from time to time
-    constexpr uint32_t G = 24; std::vector<std::vector<uint32_t>> tmp(G); std::vector<uint32_t> all(n); std::iota(all.begin(), all.end(), 0u);
-    if (!d_.dry) for (uint32_t j = 0; j < n; j += G) {
-        const uint32_t c = std::min(G, n - j); std::vector<std::thread> th; for (uint32_t w = 0; w < 6; w++) th.emplace_back([&, w] { for (uint32_t k = w; k < c; k += 6) { const uint32_t i = all[j + k]; if (place_[i].disk) continue; tmp[k].assign(size(i) / 4, 0); s.pack(i / per_, i % per_, tmp[k].data()); if (!place_[i].dev) std::memcpy(static_cast<char*>(host_[place_[i].buf].map) + place_[i].off, tmp[k].data(), size(i)); } });
-        for (auto& t : th) t.join(); for (uint32_t k = 0; k < c; k++) if (place_[all[j + k]].dev && !place_[all[j + k]].disk) d_.upload(vram_[place_[all[j + k]].buf], tmp[k].data(), size(all[j + k]), place_[all[j + k]].off);
-        if (j / G % 16 == 15) SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));   // about every 0.6 GB: pages of the mapped model file go back to the system
+    if (!d_.dry) {
+        // Use the Windows worker pool, with at most six packing tasks in flight.
+        // Fill host allocations in place and submit several VRAM uploads together.
+        constexpr uint32_t G = 24;
+        constexpr std::array<uint32_t, 6> lanes{0, 1, 2, 3, 4, 5};
+        std::array<uint32_t*, G> dst{};
+        std::array<uint64_t, G> offset{};
+        std::array<std::exception_ptr, lanes.size()> errors{};
+        const uint64_t capacity = std::max<uint64_t>(16u << 20, slot_);
+        Buffer staging = d_.alloc(capacity, Mem::HostRead);
+        try {
+            uint64_t touched = 0;
+            for (uint32_t j = 0; j < n;) {
+                const uint32_t first = j;
+                uint64_t used = 0;
+                while (j < n && j - first < G && j / per_ == first / per_) {
+                    const Place& p = place_[j];
+                    if (p.dev && used + size(j) > capacity) break;
+                    if (!p.disk) {
+                        auto* base = static_cast<char*>(p.dev ? staging.map : host_[p.buf].map);
+                        offset[j - first] = used;
+                        dst[j - first] = reinterpret_cast<uint32_t*>(base + (p.dev ? used : p.off));
+                        if (p.dev) used += size(j);
+                        touched += size(j);
+                    }
+                    ++j;
+                }
+                if (s.prefetch) s.prefetch(first / per_, first % per_, j - first);
+                std::for_each(std::execution::par, lanes.begin(), lanes.end(), [&](uint32_t w) {
+                    try {
+                        for (uint32_t i = first + w; i < j; i += uint32_t(lanes.size())) {
+                            if (place_[i].disk) continue;
+                            auto* to = dst[i - first];
+                            std::memset(to, 0, size(i));
+                            s.pack(i / per_, i % per_, to);
+                        }
+                    } catch (...) { errors[w] = std::current_exception(); }
+                });
+                for (auto& error : errors) if (error) std::rethrow_exception(error);
+                if (used) {
+                    d_.begin();
+                    for (uint32_t i = first; i < j; ++i) {
+                        const Place& p = place_[i];
+                        if (p.dev) d_.copy(staging, vram_[p.buf], size(i), offset[i - first], p.off);
+                    }
+                    d_.submit();
+                }
+                if (touched >= (512ull << 20)) {
+                    SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
+                    touched = 0;
+                }
+            }
+        } catch (...) { d_.free(staging); throw; }
+        d_.free(staging);
     }
     table = d_.alloc(uint64_t(n) * 8, Mem::DeviceMapped); table2 = d_.alloc(uint64_t(n) * 8, Mem::DeviceMapped); use = d_.alloc(uint64_t(n) * 4, Mem::Device); usec = d_.alloc(uint64_t(n) * 4, Mem::HostRead); addresses(); reset();
     std::fprintf(stderr, "experts: %u of %u in VRAM (%.2f GB), %.2f GB in system RAM, scratch %.2f GB", in_vram, n, vram_bytes / 1e9, host_bytes / 1e9, double(areas_ * scap_) / 1e9); if (ndisk_) std::fprintf(stderr, ", %u are read from the SSD when needed", ndisk_); std::fputs("\n", stderr);
@@ -63,8 +120,26 @@ void Experts::need(uint32_t l, const uint32_t* ids, size_t n) {
     if (v.empty()) return; fetch(l, v); for (uint32_t i : mark) point(i);
 }
 void Experts::lift() {
-    using C = std::pair<float, uint32_t>; std::map<uint64_t, std::pair<std::vector<C>, std::vector<C>>> cls;     // per size: wanted from the disk, those in system RAM
-    for (uint32_t i = 0; i < place_.size(); i++) { const Place& p = place_[i]; const float v = score_[i] + 0.1f * prior_[i]; if (p.disk) { if (p.ring >= 0 && v > 1.0f) cls[size(i)].first.push_back({v, i}); } else if (!p.dev && p.dup < 0) cls[size(i)].second.push_back({v, i}); }
+    using C = Candidate;
+    auto& cls = by_size_;
+    for (auto& entry : cls) { entry.second.first.clear(); entry.second.second.clear(); }
+    // Only the disk experts already in the ring can move into host memory.
+    bool any = false;
+    for (int32_t owner : rown_) if (owner >= 0) {
+        const auto i = uint32_t(owner);
+        const float v = score_[i] + 0.1f * prior_[i];
+        if (v > 1.0f) { cls[size(i)].first.emplace_back(v, i); any = true; }
+    }
+    if (!any) return;
+    for (uint32_t layer = 0; layer < nl_; ++layer) {
+        auto& candidates = cls[size_[layer]];
+        if (candidates.first.empty()) continue;
+        for (uint32_t i = layer * per_; i < (layer + 1) * per_; ++i) {
+            const Place& p = place_[i];
+            if (!p.disk && !p.dev && p.dup < 0)
+                candidates.second.emplace_back(score_[i] + 0.1f * prior_[i], i);
+        }
+    }
     std::vector<uint32_t> busy; for (auto& m : flight_) { busy.push_back(m.a); if (m.b != ~0u) busy.push_back(m.b); } size_t n = 0;
     const auto less = [&](const C& a, const C& b) { if (a.first != b.first) return a.first < b.first; const uint32_t x = a.second * 2654435761u, y = b.second * 2654435761u; return x < y; };   // equally unused ones: spread over the layers
     for (auto& [z, c] : cls) {
@@ -79,8 +154,8 @@ void Experts::lift() {
 }
 std::vector<Device::CopyOp> Experts::cold(uint32_t l) {
     std::vector<Device::CopyOp> v; if (ndisk_) {                   // half (l & 1) of the staging area: free again when the copies of layer l - 2 are done
-        const uint64_t so = (l & 1) * stcap_, to0 = l % areas_ * scap_; uint64_t at = 0, to = 0; std::vector<std::pair<uint32_t, uint8_t*>> f; if (l > 1) d_.wait_copies(l - 1);
-        for (uint32_t e = 0; e < per_; e++) { const Place& p = place_[l * per_ + e]; if (p.dev) continue; if (p.disk) { if (at + size_[l] > stcap_) throw std::runtime_error("experts: staging area too small"); f.push_back({e, static_cast<uint8_t*>(stage_.map) + so + at}); v.push_back({&stage_, &scratch_, size_[l], so + at, to0 + to}); at += size_[l]; } to += size_[l]; }
+        const uint64_t so = PERSISTENT_SLOTS * slot_ + (l & 1) * stcap_, to0 = l % areas_ * scap_; uint64_t at = 0, to = 0; std::vector<std::pair<uint32_t, uint8_t*>> f; if (l > 1) d_.wait_copies(l - 1);
+        for (uint32_t e = 0; e < per_; e++) { const Place& p = place_[l * per_ + e]; if (p.dev) continue; if (p.disk) { if (at + size_[l] > stcap_) throw std::runtime_error("experts: staging area too small"); f.push_back({e, static_cast<uint8_t*>(ring_.map) + so + at}); v.push_back({&ring_, &scratch_, size_[l], so + at, to0 + to}); at += size_[l]; } to += size_[l]; }
         fetch(l, f);
     } for (auto& c : cold_[l]) v.push_back({&host_[c.buf], &scratch_, c.n, c.from, c.to}); return v; }
 std::string Experts::usage() const { std::ostringstream s; const auto* u = static_cast<const uint32_t*>(usec.map); for (uint32_t l = 0; l < nl_; l++) for (uint32_t e = 0; e < per_; e++) s << u[l * per_ + e] << (e + 1 < per_ ? ' ' : '\n'); return s.str(); }
@@ -137,17 +212,39 @@ void Experts::before(uint32_t tokens, bool small) {
     // tokens weighs seven times too much, and the placement cannot follow the text that comes after it.
     static const bool lump = std::getenv("RX_LUMP") != nullptr; const float w = lump || last_ <= 1 ? 1.0f : (1 - std::pow(DECAY, float(last_))) / ((1 - DECAY) * float(last_));
     for (uint32_t i = 0; i < place_.size(); i++) { const uint32_t n = u[i] - seen_[i]; score_[i] = score_[i] * dec + float(n) * w; if (n) { seen_[i] = u[i]; const bool in = place_[i].dev || place_[i].dup >= 0; if (last_ <= 8) { uses += n; if (in) hits += n; } } }
-    last_ = tokens; if (!small) { clear(); static const bool chk = std::getenv("RX_CHECK_EXPERTS") != nullptr; if (chk && ndisk_ && !settle_) verify("before reading"); settle_ = true; return; }
+    last_ = tokens; if (!small) {
+        clear();
+        // Only the persistent first 256 slots survive staging for prefill.
+        for (size_t s = PERSISTENT_SLOTS; s < rown_.size(); ++s) {
+            if (rown_[s] >= 0) place_[size_t(rown_[s])].ring = -1;
+            rown_[s] = -1;
+            rage_[s] = 0;
+        }
+        static const bool chk = std::getenv("RX_CHECK_EXPERTS") != nullptr; if (chk && ndisk_ && !settle_) verify("before reading"); settle_ = true; return; }
     if (ndisk_) lift();
     size_t n = adapt(0); for (int i = 0; settle_ && i < 80 && n; i++) { d_.copy_done(ticket_, true); n = adapt(0); } settle_ = false;
 }
 size_t Experts::adapt(uint32_t) {
     static const bool off = std::getenv("RX_NO_ADAPT") != nullptr; if (off) return 0; land(false); if (running_) return 0;
-    using C = std::pair<float, uint32_t>; std::vector<C> in, du; std::map<uint64_t, std::pair<std::vector<C>, std::vector<C>>> cls;   // per size: popular duplicates, experts in VRAM
-    for (uint32_t i = 0; i < place_.size(); i++) { if (i / per_ + fixed_ >= nl_) continue; const Place& p = place_[i]; const float v = score_[i] + 0.1f * prior_[i]; if (p.dup >= 0) { du.push_back({v, i}); cls[size(i)].first.push_back({v, i}); } else if (p.dev) cls[size(i)].second.push_back({v, i}); else if (v > 1.0f && !p.disk) in.push_back({v, i}); }
+    using C = Candidate;
+    auto& cls = by_size_;
+    auto& in = incoming_;
+    auto& du = duplicates_;
+    in.clear(); du.clear();
+    for (auto& entry : cls) { entry.second.first.clear(); entry.second.second.clear(); }
+    for (uint32_t layer = 0; layer + fixed_ < nl_; ++layer) {
+        auto& candidates = cls[size_[layer]];
+        for (uint32_t i = layer * per_; i < (layer + 1) * per_; ++i) {
+            const Place& p = place_[i];
+            const float v = score_[i] + 0.1f * prior_[i];
+            if (p.dup >= 0) { du.emplace_back(v, i); candidates.first.emplace_back(v, i); }
+            else if (p.dev) candidates.second.emplace_back(v, i);
+            else if (v > 1.0f && !p.disk) in.emplace_back(v, i);
+        }
+    }
     std::vector<uint32_t> busy; for (auto& m : flight_) busy.push_back(m.a); const auto free = [&](uint32_t i) { return std::find(busy.begin(), busy.end(), i) == busy.end(); }; const size_t n0 = flight_.size();
     const auto top = [](std::vector<C>& v, size_t n, bool high) { n = std::min(n, v.size()); std::partial_sort(v.begin(), v.begin() + ptrdiff_t(n), v.end(), [&](const C& a, const C& b) { return high ? a.first > b.first : a.first < b.first; }); return n; };
-    size_t left = SWAPS; for (auto& [z, c] : cls) { const size_t np = std::min(top(c.first, SWAPS, true), top(c.second, SWAPS, false));
+    size_t left = SWAPS; for (auto& [z, c] : cls) { if (c.first.empty() || c.second.empty()) continue; const size_t np = std::min(top(c.first, SWAPS, true), top(c.second, SWAPS, false));
         for (size_t k = 0; k < np && left && c.first[k].first > c.second[k].first * 1.5f + 1.0f; k++) { const uint32_t a = c.first[k].second, b = c.second[k].second, la = a / per_, lb = b / per_; if (!free(a) || (la != lb && (ncold_[lb] + 1) * z > scap_)) continue; ncold_[la]--; ncold_[lb]++; flight_.push_back({1, a, b, -1}); busy.push_back(a); left--; } }
     const size_t ni = top(in, SWAPS, true), nd = top(du, 2 * SWAPS, false); size_t s = 0, w = 0;
     for (size_t k = 0; k < ni; k++) {

@@ -2,6 +2,7 @@ build/
 refs/
 tmp/
 coord/
+coord.path
 __pycache__/
 *.obj
 *.pdb

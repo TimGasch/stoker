@@ -474,3 +474,158 @@ Three prompts (64, 66, 1 525 tokens), 200 tokens written each. The runs had diff
 With and without calibration: 200 of 200 tokens identical for all three prompts. VRAM 11.6 GB, pinned RAM 13.4 to 15.6 GB, about 4 to 5.5 GB of RAM free while running, hotspot at most 62 C.
 The estimate of 27 to 37 t/s was too high: this model spreads its uses more evenly than Qwen4 (the SSD serves 9 %, assumed were 5 to 9), and the card needs 37 ms instead of the assumed 12-18 plus 7. Profile (`profile.txt`, cold start): hyper-connections 10 ms at only 33 GB/s, experts 15 ms, attention and delta net 8 ms, router 3 ms.
 Not shown: that the numbers equal those of llama.cpp. There is no reference yet.
+
+## Decode comparison, 28 December 2026
+
+Windows, Radeon RX 7800 XT, 16 GB VRAM, 32 GB RAM. Local builds before and after the Vulkan recording and MoE changes. The baseline already includes the prefix and sampler scan changes. Each executable uses the shaders from its own build directory.
+
+Median generated tokens per second from `bench/compare_decode.py`, one repeated prompt, 8192 context, no drafts, no prompt reuse, fixed seeds, one warmup per temperature. The two Qwen3.5 models and Qwen4 used three measured requests of 128 tokens per temperature. Flash Next and NemoChonk used two of 64. The MoE models used their calibration files, with 4-bit KV on Qwen4 and Flash Next. A download was active during testing.
+
+| Model | Before, T=0 | After, T=0 | Before, T=0.8 | After, T=0.8 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.5 2B Q4_K_M | 288.51 | 303.71 | 275.65 | 297.85 |
+| Qwen3.5 4B Q4_K_M | 152.90 | 158.14 | 150.86 | 156.39 |
+| Qwen4 35B A3B GSQ-RCO IQ3_XXS | 106.57 | 107.86 | 103.49 | 105.45 |
+| Qwen3.8 Flash Next UD-IQ1_S | 31.56 | 32.81 | 36.47 | 37.03 |
+| NemoChonk 95B UD-IQ2_XXS | 79.28 | 79.85 | 62.03 | 64.03 |
+
+All 36 response strings matched, including warmups. Flash Next at T=0 varied from 22.44 to 40.67 before and 23.05 to 42.56 after. Treat small changes as tentative given cache effects and run-to-run variation. This test does not measure Flash Next GSQ-RCO Q2_0 or speculative decoding.
+
+`tests/test_decode_replay.py BEFORE AFTER MODEL` checks repeated crossings of 1024 and 4096 tokens. All 12 outputs matched with the Qwen3.5 2B model. `test_sampler.exe` checks the single-candidate shortcut and presence penalties.
+
+### Expert loading
+
+A separate run with Qwen4 GSQ, one draft, 4-bit KV and two measured 128-token requests per temperature took 19.54 s to become ready before batching and 12.95 s after. All six responses matched. Windows file caching can affect this single pair. NemoChonk loaded from HDD in 282.93 s with the new loader and decoded at 79.10 and 58.51 tokens/s. This separate run illustrates sampling variance.
+
+The first shard of Flash Next GSQ-RCO Q2_0 contains Q5_0 shared down projections. The loader widens their signed values into Q8_0 tiles while preserving the original FP16 scales. A packed 2560 by 640 matrix matched all 1,638,400 reference values and 327,680 padded zeros. This checks packing only.
+
+## Prompt lookup and disk cache, 28 December 2026
+
+Radeon RX 7800 XT, one client, Qwen3.5 2B Q4_K_M, 4096 context, greedy, no MTP. With prompt lookup, two runs of the ten mixed prompts from the historical suite reached harmonic means of 368.17 and 368.36 generated tokens/s. The run without lookup was 292.37 tokens/s. Each prompt generated 256 tokens with prompt caching off. All ten strings matched the reference in both runs of the final lookup algorithm. An earlier variant produced a different continuation on the story prompt.
+
+The Roman Empire completion repeated a paragraph. Five warm repeats measured 702.72 to 705.06 tokens/s, median 703.14. Excluding that prompt, the two mixed means were 349.69 and 349.83 tokens/s. Report repetitive output and copy-heavy edits separately from general generation.
+
+On Flash Next GSQ-RCO Q2_0 the prefill staging allocation doubles as a decode cache. A 128-token Vulkan explanation took 7078 expert reads before and 4553 with the additional cache. A shorter warmup then reduced disk traffic reported by the expert reader from 28.27 to 5.02 GB across startup and the request. The three answers matched. Observed decode rates of 20.4, 20.9 and 21.3 tokens/s are individual runs with varying free memory. A further run with lookup returned the same answer at 20.0 tokens/s.
+
+Bonsai 27B Q2_0 with three draft tokens and 4-bit KV, same fixed prompt, 128 generated tokens, two measured runs per temperature. Caching the draft command buffers moved the median from 68.64 to 71.44 tokens/s greedy and 65.71 to 68.24 at temperature 0.8. All six responses including warmups matched.
+
+On the RX 7800 XT, bench/verified_edit.py with Qwen3.5 2B Q4_K_M and --runs 5 measured a median of 283.36 tokens/s with greedy decoding and 1323.39 tokens/s with prompt lookup (4.67x), after one warmup per mode. Median request time through the last text chunk including prefill fell from 1.493 s to 0.389 s. Each answer used 406 tokens and took 406 or 73 decode steps respectively. The task renames a variable and returns the entire Python function, reusing most of the input. All answers matched the expected edit after stripping code fences and outer whitespace.
+
+## NVFP4 tile packing for Qwen4-sized projections
+
+The AVX2 packer converts GGUF NVFP4 codes to the existing cb11 Vulkan layout. On synthetic 4096-row buffers, the median of six timed samples (ten passes per sample, input bytes only) rose from 0.63 to 43.87 GB/s at K=512 and from 0.65 to 10.91 GB/s at K=2048. Repeated reads can hit CPU cache. The CPU reference checks every byte including scale and tail padding. All 40 cb11 GPU tests passed. These measurements cover packing only. The jesdga Basalt container still requires an importer, including expert scales and dense sections, before end-to-end testing.
+
+## Qwen4 35B prompt lookup on GSQ-RCO IQ3_XXS
+
+On the RX 7800 XT, greedy decoding with a 4096-token context and MTP disabled via RX_NO_MTP=1, bench/verified_edit.py --runs 3 improved from 93.54 to 233.61 tokens/s median, 406 to 74 decode steps, and 4.737 to 2.147 seconds including the prompt. All edits matched. For ten mixed prompts of 256 output tokens each, standalone lookup averaged 101.04 tokens/s versus 128.01 for MTP with one draft (harmonic means, default 16-bit KV, no expert usage profile). Keep MTP for general use. These are GGUF results. tools/inspect_basalt.py reads v2 section metadata and optionally verifies SHA-256 digests, without loading the model for inference.
+
+## Qwen4 35B-A3B NVFP4 from a Basalt file, 28 December 2026
+
+`tools/basalt_to_gguf.py` turns `Qwen4-35B-A3B-NVFP4.basalt` (jesdga/Qwen4-35B-A3B-Basalt, 34.4 GB) into a 32.72 GB GGUF in about four minutes and verifies the section checksums. The NVFP4 expert blocks have the layout of GGUF NVFP4 and are copied unchanged, as are embedding, n-gram table, router and the other BF16/F32 weights. int8 rows with one FP32 scale per row become Q8_0 with that scale rounded to FP16, the E4M3 hyper-connection matrices Q8_0 (output_hc_* F16). Every expert has one FP32 scale per matrix; the engine reads them from `blk.N.ffn_exps_scale.weight` and applies them in `moe_act_sc` (gate before SiLU, up times down in front of the down matrix). Models without that tensor use the same kernels as before. Not taken over at first: the MTP draft block (added later the same day, below), DFlash drafter, vision tower.
+
+RX 7800 XT, build of this state, no drafts, 16-bit cache, expert counts from `results/qwen4/usage_calib.txt`, one run each:
+
+| | NVFP4 from Basalt | GSQ-RCO IQ3_XXS |
+|---|---:|---:|
+| Perplexity, 2 046 tokens (llama.cpp with the GSQ file: 5.848) | 5.801 | 5.833 |
+| Question set | 20 of 20 | 19 of 20 (E-085, older build) |
+| Ten mixed prompts, 256 tokens written, t/s | 79.0 | 95.4 |
+| 26 620-token prompt, reading / writing t/s | 1433 / 62.8 | 1383 / 74.3 |
+| Experts in VRAM / system RAM | 4 416 of 10 240 / 10.3 GB | 7 041 of 10 496 / 4.2 GB |
+
+KL against the saved llama.cpp logits is 0.093 for NVFP4 and 0.016 for GSQ; those logits come from the GSQ weights, so this measures the difference between two quantisations, not quality. In a 200-token profile 85 % of the expert uses were found in VRAM for NVFP4 and 96 % for GSQ; expert gate+up took 2.17 against 1.20 ms per token and routing 2.09 against 1.16 ms (`results/profiles/profile_basalt_gsq.log`).
+
+## Expert use by kind of task, 28 December 2026
+
+`bench/expert_profiles.py gen|count|report qwen4|flash`: coding, chat, research, tool calling and terminal, two halves each with different tasks, thinking off. A placement is chosen from the counts of half A (most uses per byte until VRAM is full) and tested on the uses of half B. This is an offline calculation with a placement that stays fixed; the engine's adaptation while it writes is not included, and no speed was measured. Numbers: share of expert uses found in VRAM, reading and writing together, mean of the five kinds.
+
+| Model, share of experts in VRAM | Profile of the same kind | One profile from all five | Only the four other kinds |
+|---|---:|---:|---:|
+| Qwen4 35B GSQ, 73 % | 97.8 % | 94.8 % | 84.8 % |
+| Flash Next GSQ Q2_0, 16 % | 60.6 % | 41.6 % | 24.4 % |
+
+For writing only: Qwen4 97.8 / 95.8 / 88.7 %, Flash Next 61.7 / 45.4 / 31.5 %. On Flash Next the VRAM choices of chat and research agree to about 45 % (74 % between the two halves of one kind), chat and coding to 5-19 %. Full tables: `results/profiles/*_report.txt`.
+
+Speed on Flash Next (`bench/expert_profiles.py speed flash`, server, no drafts, greedy, up to 200 tokens per answer, the tasks of half B, one run per cell, order of the profiles turned from kind to kind; own = counts of half A of the same kind, general = half A of all five mixed, current = `results/flash/usage_calib.txt`):
+
+| Writing, t/s | own | general | current |
+|---|---:|---:|---:|
+| coding | 19.18 | 20.83 | 21.90 |
+| chat | 24.57 | 26.18 | 21.22 |
+| research | 23.56 | 24.95 | 20.77 |
+| tool calling | 15.65 | 16.15 | 15.72 |
+| terminal | 24.73 | 24.15 | 24.41 |
+| harmonic mean | 20.87 | 21.78 | 20.37 |
+
+A profile per kind of task was not faster than one mixed profile, although the offline calculation above gives 60.6 against 41.6 % hits. The likely reason, not measured separately: the engine exchanges experts while it writes and the start profile loses its weight within a few hundred tokens. The noise between repeated runs was not measured; part of the experts is read from the SSD, so the file cache of Windows plays in. No switching of profiles was built into the engine.
+
+## The MTP draft block of the Basalt file, 28 December 2026
+
+`tools/basalt_to_gguf.py` now writes the sections `mtp/*` as layer 40 (33.01 GB in total). The int8 matrices are already Q8_0 blocks and are copied; `fc_embedding` and `fc_hidden` side by side are `eh_proj`; `index_qk_proj` holds the 512 query rows and then the 128 key rows. The Q2_0 experts keep codes and scales apart, gate and up alternating row by row; they are put back into GGUF blocks. Checked against layer 40 of the GSQ file, which holds the same block in Q4_K: dense matrices correlate 0.995-0.997, all 256 experts 0.87-0.91 (ternary against 4 bit), norms and router 1.000. The engine needed one kernel, `embed_q8`, because the draft path expands the token embedding on the GPU and this file has it in Q8_0.
+
+RX 7800 XT, build of this state, expert counts from `results/qwen4/usage_calib.txt`, temperature 0, one run each, harmonic mean of the ten mixed prompts:
+
+| Qwen4 35B | no draft block | block loaded, no drafts | 1 draft | 2 drafts |
+|---|---:|---:|---:|---:|
+| NVFP4 from Basalt, t/s | 79.0 | 77.2 | 101.9 | 106.7 |
+| NVFP4, after a 26 620-token prompt | 62.8 | 60.9 | 76.6 | 72.5 |
+| GSQ IQ3_XXS, t/s | - | 95.4 | 140.3 | - |
+| GSQ, after a 26 620-token prompt | - | 74.3 | 93.7 | - |
+
+All ten answers with 1 and with 2 drafts are identical to those without; question set with 2 drafts 20 of 20. In a single 200-token prompt 81 % of the drafts were accepted (GSQ: 82 %). Raw lines: `results/profiles/speed_mtp.log`.
+
+## Qwen4 towards 300 t/s with a 64k context, 28 December 2026
+
+Question: how far does writing speed go with `-c 65536`? Free text stays near the MTP level: about one extra token per step is all the head gives, and a plain step costs 9.3 ms. Text that repeats the prompt is different. A verification pass of 8 tokens costs 1.94 times a pass of one (18.1 against 9.3 ms, `RX_CK=1`), so lookup can reach several hundred. Until now lookup was switched off on Qwen4 whenever the draft block was loaded.
+
+Changes: (1) lookup and MTP together. The draft block is brought up to date before the first pass of a run of lookups; feeding it in every pass cost about 2.6 ms a step, so within a run it is not fed and its window starts anew at the next draft. (2) With drafts, a pass is only made for a match that also holds 3 and 4 tokens back (a 4-token pass brought 2 tokens in 18 ms, a draft step 2 in 14 ms). (3) After one differing token the same source is read on, which covers renamed words. Without drafts the lookup rule is unchanged.
+
+GSQ IQ3_XXS, RX 7800 XT, temperature 0, `bench/qwen4_64k.py`, one run each, tokens per second over all tokens of a group. "edit": return four source files of 700-800 tokens with one name changed; "long": the same for two of them behind 55 000 prompt tokens; "free": ten mixed questions.
+
+| Writing, t/s | edit | long | free |
+|---|---:|---:|---:|
+| before: 1 draft, no lookup | 146.5 | 121.8 | 134.9 |
+| lookup without draft block (`RX_NO_MTP=1`, `--drafts 0`) | 289.8 | 235.2 | - |
+| 1 draft + lookup | 279.9 | 239.1 | 133.0 |
+| 1 draft + lookup, `--kv-bits 4`, `RX_VRAM_TOTAL=12.2` | 304.1 | 258.3 | 139.0 |
+
+The four files of the last row: 289, 298, 324, 306 t/s. The edited files are identical to those of the build before; in the first file the model itself misses something in every variant. `tests/test_lookup.py` passes with and without the draft block. Not done: passes of more than 8 tokens. An 8-token pass takes 22-24 ms on real text, of which expert gate+up 5.4, hyper-connections 5.1, expert down 2.7 and routing 2.2 ms. The Basalt file reached 162-197 t/s on two of the edit files with default settings. Logs: `results/q4speed/`.
+
+### Free text: 300 t/s is out of reach for Qwen4 35B on this card
+
+Same setup (`-c 65536`, `--kv-bits 4`, `RX_VRAM_TOTAL=12.2`, lookup on), the ten free questions, one run: 138.9 t/s with 1 draft, 154.9 with 3 (single questions 139-201). Edit tasks with 3 drafts: 285.8 t/s against 304.1 with 1. So 3 drafts suit chat, 1 draft suits file edits.
+
+Tried and dropped: draft length chosen from the draft block's own probability (one submit per draft). On one prompt of 400 tokens 172.2 t/s at threshold 0.8 and 7 drafts against 170.0 with 3 fixed drafts; not worth the code. The card is not idling: during decoding it ran at 2580 MHz (median), memory 2425 MHz, 98 % load. A step with 1 draft takes 12 ms of card time for 1.8 tokens; 300 t/s would need 6 ms, and the expert matrices, about 2 ms of a single-token pass, are too small a part to close that by removing them.
+
+For comparison, Qwen3.5 2B Q4_K_M at 64k on the same questions, no drafts: 296.2 t/s (16-bit cache), 289.1 (4-bit). It is a far smaller and weaker model.
+
+## Image input in the engine (Qwen4 35B), 28 December 2026
+
+The mmproj GGUF now runs inside Stoker (`src/vision.cpp`, `shaders/vit_*`, `--mmproj`, `--image`, image parts in `/v1/chat/completions`); llama.cpp is no longer needed for Qwen4 35B. Flash Next, the dense Qwen models and other projector types still go to llama.cpp. Design in `ARCHITECTURE.md`.
+
+Checks, RX 7800 XT, `mmproj-F32.gguf`, GSQ IQ3_XXS, temperature 0:
+
+- Encoder against numpy from the same GGUF (`tests/test_vision.py`), 160 and 464 image tokens: cosine 1.000000 per token, relative error 0.0000.
+- Four questions about three drawn pictures against llama.cpp with `--mmproj`: the same prompt token counts (518, 444, 434, 1265), the same answers in content. These pictures are simple; this is no statement about quality on photographs.
+- A picture before and behind about 16 000 tokens of text, a second picture in a later turn (16 639 tokens reused), `--lookup` on a transcription of a picture (same output, 133 -> 223 t/s for the repeated text): all answers right.
+- Encoding: 0.08 s for 160 image tokens, 0.25 s for 464. The projector takes 0.89 GB of VRAM; with `-c 131072 --kv-bits 4` then 5116 of 10496 experts are in VRAM.
+- Without pictures, against v0.1: Qwen4 140.3 -> 141.0 t/s (1 draft), 95.6 -> 96.4 (none), Qwen3.5 2B 277.7 -> 294.3, 4B 148.9 -> 154.5, outputs identical. `test_injection`, `test_sessions`, `test_lookup`, `test_decode_replay` pass.
+
+The third file of the edit group of `bench/qwen4_64k.py` is now `tools/vision.py` (the script used before is not part of the repository), so the numbers of that group above are not reproducible to the digit.
+
+Limits: at most 1280 image tokens per picture (`--image-max-tokens`), 8 pictures per request; conversations with pictures are not written to state files or saved sessions; no video.
+
+## README numbers checked against version 0.2, 28 December 2026
+
+Stoker's speeds measured again with the current build: prompts, request settings and warm-up of `bench/suite.py`, 4096 context, temperature 0, 256 tokens, the engine settings of the original rows, three rounds, per prompt the median and then the harmonic mean. llama.cpp was not run again. Data: `results/readme_check/`.
+
+| Model | README before | now | settings |
+|---|---:|---:|---|
+| Qwen4 35B-A3B GSQ-RCO IQ3_XXS | 144.3 | 144.9 | 1 draft |
+| Qwen4 35B-A3B UD-IQ4_XS | 105.6 | 126.0 | 1 draft |
+| Inkling 2 Mini UD-IQ3_XXS | 62.6 | 68.0 | no draft, `RX_VRAM_TOTAL=11.2` |
+| NemoChonk 95B UD-IQ2_XXS | 70.7 | 65.7 | no draft, `RX_VRAM_TOTAL=12.1` |
+
+Not measured again: Qwen3.5 9B (file no longer on this PC) and Qwen3.8 27B (only an incomplete download is there). Why NemoChonk is slower than before was not looked into.
+
+Flash Next UD-IQ1_S, 32 768 context, no drafts: question set 20 of 20, API tests passed, five of five hidden facts in a 9 979-token prompt. The question set on other models, one run each: Qwen3.5 2B 14 of 20, 4B 18 of 20, Ternary Bonsai 27B 17 of 20.

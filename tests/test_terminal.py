@@ -53,7 +53,23 @@ c = new(); before = len(got); c.loop(lambda p: next(lines)); t = c.out.getvalue(
 ok("one ASCII banner before the chat greeting", C.LOGO.isascii() and t.startswith(C.LOGO+"\n\nAsk something") and t.count(C.LOGO) == 1)
 colored = new(); colored.color = True; colored.loop(lambda _: "/bye")
 intro = colored.out.getvalue().split("\n\n")[0]
-ok("three flame colors, reset before the prompt", len(set(re.findall(r"\x1b\[38;2;[\d;]+m", intro))) == 3 and intro.endswith("\x1b[0m") and re.sub(r"\x1b\[[\d;]+m", "", intro) == C.LOGO)
+ok("three flame colors, reset before the prompt", len(set(re.findall(r"\x1b\[38;2;[\d;]+m", intro))) == 3 and re.findall(r"\x1b\[[\d;]+m", intro)[-1] == "\x1b[0m" and re.sub(r"\x1b\[[\d;]+m", "", intro) == C.LOGO)
+import logo
+class Screen(io.StringIO):
+    pass
+seen = lambda line: re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line)
+lines_of = logo.frame(logo.wordmark(), ["x"*logo.WW]*9)
+ok("start screen: fixed size, three flame colours", len(lines_of) == logo.ROWS and max(len(seen(l)) for l in lines_of) <= logo.WIDTH and {c for row in logo.flame() for c in row} == {None, logo.YELLOW, logo.ORANGE, logo.RED})
+facts = ["experts: 7 of 9 in VRAM (1.00 GB)", "Some Card, loaded in 2.0 s, 11.60 GB on the GPU"]
+for animate, end in ((True, "done"), (True, "fail"), (False, "done"), (False, "fail")):
+    s = Screen(); splash = logo.Splash(s, "m", "Q4", 4096, animate=animate); splash.start(); time.sleep(.15)
+    splash.done(facts) if end == "done" else splash.fail()
+    shown = s.getvalue()
+    ok(f"start screen {'animated' if animate else 'still'}, {end}: terminal left as before", shown.count("\x1b[?25l") == shown.count("\x1b[?25h") and shown.count("\x1b[?7l") == shown.count("\x1b[?7h") and (end == "fail" or all(x in seen(shown) for x in ("4,096 tokens", "7 of 9 in VRAM", "Some Card", "ready"))))
+ok("version and stage on the start screen", f"{logo.STAGE} {logo.NUMBER}" in C.LOGO and f"{logo.STAGE.upper()} {logo.NUMBER}" in seen(logo.badge()))
+import subprocess as sp
+models_py = str(Path(C.__file__).parent/"models.py")
+ok("--version and -v", all(sp.run([sys.executable, models_py, a], capture_output=True, text=True).stdout == f"stoker {logo.VERSION}\n" for a in ("--version", "-v", "--v", "version")))
 ok("commands", c.verbose and not c.think and c.temp == 0.5 and c.system == "Sei nett" and c.log == [] and "not a sensible number" in t and "/set verbose" in t and next(lines) == "never")
 ok("several lines, one question", len(got) == before+1 and got[-1]["messages"][-1]["content"] == "a\nb")
 def stop(p, k=[0]):

@@ -36,5 +36,48 @@ int main() {
         check(ok, "K6T64 keeps every weight bit-identical");
     }
     check(f32_to_f16(f16_to_f32(0x3555)) == 0x3555 && f16_to_f32(0x3c00) == 1.0f, "half float conversion");
+    {
+        constexpr size_t rows = 64, cols = 640, padded = 768;
+        std::vector<uint8_t> raw((rows + 1) * row_bytes(G_Q5_0, cols));
+        std::vector<uint8_t> ref(rows * row_bytes(G_Q8_0, padded), 0);
+        for (auto& v : raw) v = uint8_t(g());
+        bool ok = true;
+        for (size_t r = 0; r < rows; ++r) {
+            auto* s = raw.data() + (r + 1) * row_bytes(G_Q5_0, cols);
+            auto* out = ref.data() + r * row_bytes(G_Q8_0, padded);
+            for (size_t j = 0; j < cols / 32; ++j) {
+                s[22*j] = 0; s[22*j+1] = 0x3c;
+                out[34*j+1] = 0x3c;
+                float v[32];
+                dequant_row(G_Q5_0, s + 22*j, v, 32);
+                for (int i = 0; i < 32; ++i) {
+                    ok &= v[i] >= -16 && v[i] <= 15;
+                    out[34*j+2+i] = uint8_t(int(v[i]));
+                }
+            }
+        }
+        std::vector<uint32_t> a(ref.size()/4), b(a.size());
+        tile_pack_wide(G_Q5_0, raw.data(), 1, rows, cols, a.data());
+        tile_pack(G_Q8_0, ref.data(), 0, rows, padded, b.data());
+        check(ok && a == b, "Q5_0 shared expert widening and padding");
+    }
+    for (uint64_t cols : {512u, 2048u}) for (uint64_t rows : {13u, 64u}) {
+        const auto stride = row_bytes(G_NVFP4, cols);
+        std::vector<uint8_t> raw((rows + 1) * stride);
+        for (auto& x : raw) x = uint8_t(g());
+        std::vector<uint32_t> packed(64 * stride / 4, ~0u);
+        tile_pack(G_NVFP4, raw.data(), 1, rows, cols, packed.data());
+        std::vector<uint8_t> ref(64 * stride, 0);
+        for (uint64_t r = 0; r < rows; ++r) for (uint64_t block = 0; block < cols / 64; ++block) {
+            const auto* src = raw.data() + (1 + r) * stride + block * 36;
+            auto* dst = ref.data() + block / 4 * 144 * 64 + r * 16;
+            std::memcpy(dst + block % 4 * 4, src, 4);
+            for (int i = 0; i < 64; ++i) {
+                const int code = (src[4 + i / 16 * 8 + i % 8] >> (i / 8 % 2 * 4)) & 15;
+                dst[(1 + block % 4 * 2 + i / 32) * 64 * 16 + i % 32 / 2] |= uint8_t(code << (i % 2 * 4));
+            }
+        }
+        check(std::memcmp(packed.data(), ref.data(), ref.size()) == 0, "NVFP4 scales, codes and tail");
+    }
     return bad ? 1 : 0;
 }

@@ -89,6 +89,8 @@ public:
     double submit();
     double between(uint32_t a, uint32_t b) const { return double(stamps_[b] - stamps_[a]) * period_ * 1e-9; }
 
+    // Shared with upload/download. Finish the copy before the next transfer.
+    const Buffer& staging();
     void upload(const Buffer& dst, const void* data, VkDeviceSize size, VkDeviceSize off = 0);
     void download(const Buffer& src, void* data, VkDeviceSize size, VkDeviceSize off = 0);
 

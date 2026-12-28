@@ -15,7 +15,7 @@ float f16_to_f32(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si1
 uint16_t f32_to_f16(float f) { return uint16_t(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), 0))); }
 uint64_t row_bytes(uint32_t t, uint64_t n) {
     switch (t) {
-        case G_F32: return n * 4; case G_F16: case G_BF16: return n * 2; case G_Q4_0: case G_IQ4_NL: return n / 32 * 18; case G_Q8_0: return n / 32 * 34;
+        case G_F32: return n * 4; case G_F16: case G_BF16: return n * 2; case G_Q4_0: case G_IQ4_NL: return n / 32 * 18; case G_Q5_0: return n / 32 * 22; case G_Q8_0: return n / 32 * 34;
         case G_Q4_K: return n / 256 * 144; case G_IQ4_XS: return n / 256 * 136; case G_IQ2_XXS: return n / 256 * 66; case G_IQ2_XS: return n / 256 * 74; case G_IQ2_S: return n / 256 * 82; case G_IQ1_S: return n / 256 * 50; case G_NVFP4: return n / 64 * 36; case G_Q1_0: return n / 128 * 18; case G_Q2_0: return n / 64 * 18; case G_Q2_K: return n / 256 * 84; case G_Q3_K: case G_IQ3_S: return n / 256 * 110; case G_IQ3_XXS: return n / 256 * 98; case G_IQ1_M: return n / 256 * 56; case G_Q5_K: return n / 256 * 176; case G_Q6_K: return n / 256 * 210; default: return 0;
     }
 }
@@ -77,6 +77,16 @@ void dequant_row(uint32_t t, const uint8_t* s, float* y, uint64_t n) {
         case G_F32: std::memcpy(y, s, n * 4); return;
         case G_F16: for (uint64_t i = 0; i < n; i++) y[i] = h(s + 2 * i); return;
         case G_BF16: for (uint64_t i = 0; i < n; i++) { uint16_t v; std::memcpy(&v, s + 2 * i, 2); uint32_t u = uint32_t(v) << 16; std::memcpy(y + i, &u, 4); } return;
+        case G_Q5_0:
+            for (uint64_t b = 0; b < n / 32; ++b, s += 22, y += 32) {
+                const float d = h(s);
+                for (int i = 0; i < 32; ++i) {
+                    const int lo = (s[6 + i % 16] >> (4 * (i / 16))) & 15;
+                    const int hi = (s[2 + i / 8] >> (i % 8)) & 1;
+                    y[i] = d * float(lo + 16 * hi - 16);
+                }
+            }
+            return;
         case G_Q4_0: for (uint64_t b = 0; b < n / 32; b++, s += 18, y += 32) { float d = h(s); for (int i = 0; i < 16; i++) { y[i] = d * float((s[2 + i] & 15) - 8); y[i + 16] = d * float((s[2 + i] >> 4) - 8); } } return;
         case G_IQ2_XXS: case G_IQ2_XS: case G_IQ2_S: case G_IQ1_S: {
             const uint64_t B = row_bytes(t, 256); static const float M[4] = {8, 25, 43, 0};

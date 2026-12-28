@@ -14,6 +14,9 @@
 | `Qwen3.5-4B-Q4_K_M.gguf`, `Qwen3.5-2B-Q4_K_M.gguf` | unsloth/Qwen3.5-4B-GGUF, -2B-GGUF | Apache-2.0 tag | 2 740 937 888, 1 280 835 840 | `<SSD_CACHE>`, SHA-256 checked | qwen35 family |
 | `Qwen3.8-27B-UD-IQ3_XXS.gguf` | unsloth/Qwen3.8-27B-GGUF | Apache-2.0 tag | 10 934 860 704 | same | qwen35 family |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF | Apache-2.0 | 15 537 914 144 | `<SSD_CACHE>\q4gsq`, SHA-256 checked; part 2 is a hard link to the unsloth table (read only) | comparison E-085, E-086 |
+| `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) | Apache-2.0 | 7 912 178 944 | LM Studio folder (read only) | qwen35 family with a Hadamard transform over 1024 values (`shaders/prism.comp`) and its own MTP head |
+| `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` | same | Apache-2.0 | 931 145 856 | same | image input through llama.cpp, not tested |
+| Qwen4 35B `mmproj-F32.gguf` | unsloth/Qwen4-35B-A3B-GGUF | Apache-2.0 | 1 786 304 768 | LM Studio folder (read only) | image input |
 | `Inkling-2-Mini-UD-IQ3_XXS.gguf` | user's own file, SHA-256 equals unsloth/Inkling-2-Mini-GGUF | Apache-2.0 tag | 11 663 310 784 | user's `models` folder (read only) | inkling2_loop family |
 | `gemma-4-12b-it-Q4_K_M.gguf` | unsloth/gemma-4-12b-it-GGUF | Apache-2.0 tag | 7.1 GB | `<SSD_CACHE>` | gemma4 family |
 

@@ -1,4 +1,8 @@
 """Chat in the terminal, used like `ollama run`: starts the server for one model, talks to it, stops it at the end. Called by tools/models.py."""
+from pathlib import Path
+import logo
+import re
+import tempfile
 import ctypes, http.client, json, os, socket, subprocess, sys, threading, time
 
 LOGO = r"""       .
@@ -7,7 +11,7 @@ LOGO = r"""       .
    |/   \   / __| | __|/ _ \ | |/ / / _ \| '__|
   /   .  \  \__ \ | |_| (_) ||   < |  __/| |
   \  /|  /  |___/  \__|\___/ |_|\_\ \___||_|
-   '---'"""
+   '---'"""+f"{'':12}{logo.STAGE} {logo.NUMBER}"
 
 def supports_color(out):
     if not out.isatty() or os.getenv("NO_COLOR") or os.getenv("TERM") == "dumb":
@@ -41,12 +45,18 @@ def banner(color):
 
 
 HELP = """  /set verbose | quiet        show or hide the technical data after every answer
+  /attach PATH                add a file, automatically load vision for images
+  /paste                      attach the clipboard image (requires Pillow)
+  /detach                     discard all pending files
   /set think | nothink        let the model think first or not
   /set showthink | hidethink  print the thoughts or not
   /set system TEXT            instruction for the model (starts a new conversation)
   /set temp X | max N         temperature, longest answer in tokens
   /set ctx 64k                context length; loads the model again, the conversation stays
   /show                       model, memory and settings
+  /save NAME                  save conversation and prompt state
+  /load NAME                  restore a saved conversation
+  /sessions                   list saved conversations
   /clear                      forget the conversation
   /bye                        quit (also Ctrl+Z and Enter)
   \"\"\"                         start and end of a text with several lines
@@ -165,11 +175,28 @@ def report(x, load_s, ctx, drafts, facts, heat=None):
 
 
 class Chat:
-    def __init__(self, server, entry, a, heat=None, out=None, launch=None, resize=None):
+    def __init__(self, server, entry, a, heat=None, out=None, launch=None, resize=None, vision=None):
         self.s, self.e, self.heat, self.out, self.launch, self.fit, self.used = server, entry, heat, out or sys.stdout, launch, resize, 0
         self.verbose, self.think, self.show = a.verbose, not a.nothink, not a.hidethinking
         self.temp, self.max, self.system, self.log = a.temp, a.max, a.system, []
         self.color = supports_color(self.out)
+        self.pending = []
+        self.greeted = False                      # the start screen of logo.py was shown already
+        self.vision = vision
+        self.text_entry = None
+
+    def switch(self, target):
+        """Only one backend may occupy the GPU. Keep history and recover on startup failure."""
+        self.put(f"loading {target['engine']} with {target['ctx']} tokens of context ...\n")
+        self.s.stop()
+        try:
+            self.s = self.launch(target)
+        except (RuntimeError, OSError, KeyboardInterrupt) as exc:
+            self.put(f"switch failed: {exc}. Restoring {self.e['engine']} ...\n")
+            self.s = self.launch(self.e)
+            return False
+        self.e = target
+        return True
 
     @property
     def ctx(self):
@@ -197,6 +224,9 @@ class Chat:
 
     def ask(self, text):
         """One question. True if it was answered (or stopped by the user after the first words)."""
+        if self.pending:
+            import attachments
+            text = attachments.content(text, self.pending)
         m = ([{"role": "system", "content": self.system}] if self.system else [])+self.log+[{"role": "user", "content": text}]
         body = {"messages": m, "max_tokens": self.max or self.ctx, "enable_thinking": self.think, "chat_template_kwargs": {"enable_thinking": self.think}}
         if self.temp is not None:
@@ -227,6 +257,7 @@ class Chat:
             return False
         self.put((off if mode == "think" else "")+"\n")
         if got["text"] or got["think"]:
+            self.pending.clear()
             self.log += [{"role": "user", "content": text}, {"role": "assistant", "content": got["text"].strip("\n")} | ({"reasoning_content": got["think"].strip("\n")} if got["think"].strip() else {})]
         if last:
             x = numbers(last, time.time()-t); self.used = x["prompt"]+x["n"]
@@ -237,14 +268,91 @@ class Chat:
             self.put("\n"+report(x, self.s.load_s, self.ctx, self.e.get("drafts", 0), self.s.facts(), h)+"\n")
         return True
 
+    def session(self, words):
+        if self.e.get("arch") != "qwen4exp" or self.e["engine"] == "llama.cpp":
+            raise ValueError("saved sessions require Stoker with qwen4exp")
+        folder = Path(os.getenv("STOKER_SESSION_DIR") or Path(os.getenv("LOCALAPPDATA") or ".")/"Stoker"/"sessions")
+        if words == ["/sessions"]:
+            names = sorted(p.stem[5:] for p in folder.glob("chat-*.json") if p.is_file())
+            self.put(("\n".join(names) or "no saved sessions")+"\n")
+            return
+        if len(words) != 2 or words[0] == "/sessions":
+            raise ValueError("use /save NAME, /load NAME or /sessions")
+        action, name = words[0][1:], words[1]
+        if not re.fullmatch(r"[a-zA-Z0-9.-]{1,200}", name) or name in (".", ".."):
+            raise ValueError("invalid session name (use ASCII letters, digits, dot and hyphen)")
+        path = folder / f"chat-{name.lower()}.json"
+        if action == "load":
+            data = json.loads(path.read_text(encoding="utf8"))
+            if not (isinstance(data, dict) and isinstance(data.get("messages"), list)
+                    and isinstance(data.get("system"), (str, type(None)))
+                    and isinstance(data.get("used"), int)
+                    and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                            and isinstance(m.get("content"), str) for m in data["messages"])):
+                raise ValueError("invalid saved conversation")
+        elif not self.log:
+            raise ValueError("no conversation to save")
+        c = http.client.HTTPConnection("127.0.0.1", self.s.port, timeout=600)
+        try:
+            c.request("POST", "/v1/sessions/"+action, json.dumps({"session": name.lower()}),
+                      {"Content-Type": "application/json"})
+            r = c.getresponse()
+            result = json.loads(r.read())
+            if r.status != 200:
+                raise RuntimeError(result["error"]["message"])
+        finally:
+            c.close()
+        if action == "save":
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=folder, delete=False, encoding="utf8") as f:
+                json.dump(dict(messages=self.log, system=self.system, used=self.used), f, ensure_ascii=False)
+            os.replace(f.name, path)
+            self.put(f"saved {name}\n")
+        else:
+            self.log, self.system, self.used = data["messages"], data["system"], data["used"]
+            if result.get("warning"):
+                self.put(result["warning"]+"\n")
+            self.put(f"loaded {name}\n")
+
     def command(self, l):
         """A line that starts with a slash. False ends the program."""
         w = l.split(None, 2)
         flags = {"verbose": ("verbose", True), "quiet": ("verbose", False), "think": ("think", True), "nothink": ("think", False), "showthink": ("show", True), "hidethink": ("show", False)}
         if w[0] in ("/bye", "/exit", "/quit"):
             return False
-        if w[0] == "/clear":
+        if w[0] in ("/attach", "/paste"):
+            import attachments
+            try:
+                path = l[len("/attach"):].strip().strip('"')
+                part = attachments.clipboard_image() if w[0] == "/paste" else attachments.read_file(path)
+                if part["type"] == "image_url" and not self.e.get("mmproj") and self.vision:
+                    attachments.check(self.pending + [part], True)
+                    target = self.vision(self.e)
+                    if self.log and self.used + 256 >= target["ctx"]:
+                        raise ValueError("history too long for vision. Use /clear or restart with --ctx")
+                    previous = self.e
+                    if not self.switch(target):
+                        return True
+                    self.text_entry = previous | dict(vision_projector=target["mmproj"])
+                attachments.check(self.pending + [part], self.e.get("mmproj"))
+                self.pending.append(part)
+                self.put(f"{len(self.pending)} attached for the next question\n")
+            except (OSError, ValueError) as x:
+                self.put(f"error: {x}\n")
+        elif w[0] == "/detach":
+            self.pending.clear()
+            self.put("pending files cleared\n")
+        elif w[0] in ("/save", "/load", "/sessions"):
+            try:
+                self.session(w)
+                if w[0] == "/load": self.pending.clear()
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as x:
+                self.put(f"error: {x}\n")
+        elif w[0] == "/clear":
+            self.pending.clear()
             self.log, self.used = [], 0; self.put("conversation cleared\n")
+            if self.text_entry and self.switch(self.text_entry):
+                self.text_entry = None
         elif w[0] == "/show":
             self.put(f"{self.e['name']}   {self.e['quant']}   engine {self.e['engine']}   context {self.ctx}   drafts {self.e.get('drafts', 0)}   cache {self.e.get('kv_bits', 16)} bit\n"
                      +"".join(f"{f}\n" for f in self.s.facts())+f"verbose {self.verbose}   think {self.think}   show thoughts {self.show}   temperature {'default' if self.temp is None else self.temp}   longest answer {self.max or 'no limit'}   conversation {self.used} tokens\nsystem: {self.system or '-'}\n")
@@ -253,6 +361,7 @@ class Chat:
         elif w[0] == "/set" and len(w) == 3 and w[1] in ("ctx", "context", "num_ctx") or l.startswith("/set parameter num_ctx "):
             self.resize(l.split()[-1])
         elif w[0] == "/set" and len(w) == 3 and w[1] == "system":
+            self.pending.clear()
             self.system, self.log = w[2].strip('"'), []; self.put("system text set, new conversation\n")
         elif w[0] == "/set" and len(w) == 3 and w[1] in ("temp", "max"):
             try:
@@ -266,7 +375,8 @@ class Chat:
         return True
 
     def loop(self, read=input):
-        self.put(banner(self.color)+"\n\n")
+        if not self.greeted:
+            self.put(banner(self.color)+"\n\n")
         self.put("Ask something, /? for help, /bye to quit\n")
         while True:
             try:

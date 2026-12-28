@@ -7,12 +7,15 @@
 #include "vk.hpp"
 #include <functional>
 #include <memory>
+#include <map>
 #include <string>
 #include <vector>
 namespace rx {
 class Experts {
 public:
     struct Spec { uint32_t per = 0; std::vector<uint64_t> size; std::function<void(uint32_t layer, uint32_t expert, uint32_t* dst)> pack; std::vector<double> use; double room = 0; uint32_t used = 10, areas = 1, fixed = 0;
+        // Optional read-ahead for a contiguous batch of experts in a single layer.
+        std::function<void(uint32_t layer, uint32_t first, uint32_t count)> prefetch;
         // Third level: experts beyond host_room bytes of system RAM stay in the model file. disk names their three pieces, raw packs one piece into its place. Needs areas = 2.
         double host_room = 1e30; std::function<void(uint32_t layer, uint32_t expert, DiskPiece p[3])> disk; std::function<void(uint32_t layer, int piece, const uint8_t* src, uint32_t* dst)> raw; };   // per layer; bytes; writes one expert; counts or empty; VRAM bytes incl. scratch; experts per token and layer; scratch areas used in turns by the layers; last layers whose experts all stay in VRAM
     explicit Experts(Device& d) : d_(d) {}
@@ -27,6 +30,11 @@ public:
     Buffer table, table2, use, usec;                             // addresses for small passes and for prefill, counters on the GPU and their copy
     uint64_t vram_bytes = 0, host_bytes = 0, uses = 0, hits = 0, moves = 0; uint32_t in_vram = 0;
 private:
+    using Candidate = std::pair<float, uint32_t>;
+    using Candidates = std::vector<Candidate>;
+    // Both placement passes run serially. Reuse their storage across generated tokens.
+    std::map<uint64_t, std::pair<Candidates, Candidates>> by_size_;
+    Candidates incoming_, duplicates_;
     struct Place { bool dev; uint32_t buf; uint64_t off; int32_t dup = -1; bool disk = false; int32_t ring = -1; }; struct Move { uint32_t kind, a, b; int32_t slot; }; struct Copy { uint32_t buf; uint64_t from, to, n; };
     void addresses(); void point(uint32_t i); void land(bool wait); void take_off(); void clear(); size_t adapt(uint32_t tokens);
     uint64_t size(uint32_t i) const { return size_[i / per_]; }
@@ -34,7 +42,8 @@ private:
     std::vector<Place> place_; std::vector<std::vector<Copy>> cold_; std::vector<uint32_t> seen_, ncold_; std::vector<float> score_, prior_; std::vector<int32_t> dups_; std::vector<Move> flight_; uint64_t ticket_ = 0; bool running_ = false, stale_ = false, settle_ = false;
     void verify(const char* when);                               // RX_CHECK_EXPERTS=1: compares every expert in VRAM and system RAM with the model file
     void lift();                                                 // popular experts from the disk take the places of rarely used ones in system RAM
-    void fetch(uint32_t layer, const std::vector<std::pair<uint32_t, uint8_t*>>& v); Spec sp_; std::unique_ptr<DiskReader> rd_; uint32_t ndisk_ = 0, rslots_ = 0; std::vector<uint32_t> ndl_;   /* experts on the disk per layer */ Buffer ring_, stage_; uint64_t stcap_ = 0, tick_ = 0; std::vector<int32_t> rown_; std::vector<uint64_t> rage_; uint64_t dneed_ = 0, dread_ = 0, lifts_ = 0;
+    void fetch(uint32_t layer, const std::vector<std::pair<uint32_t, uint8_t*>>& v); Spec sp_; std::unique_ptr<DiskReader> rd_; uint32_t ndisk_ = 0, rslots_ = 0; std::vector<uint32_t> ndl_;   /* experts on the disk per layer */ Buffer ring_; uint64_t stcap_ = 0, tick_ = 0; std::vector<int32_t> rown_; std::vector<uint64_t> rage_; uint64_t dneed_ = 0, dread_ = 0, lifts_ = 0;
+    static constexpr uint32_t PERSISTENT_SLOTS = 256;
     static constexpr float DECAY = 0.993f; static constexpr uint32_t SWAPS = 16, LIFTS = 24;
 };
 }

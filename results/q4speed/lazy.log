@@ -1,0 +1,19 @@
+  edit prompt    739  wrote   681   249.8 t/s  5.86 tokens/step  exact False
+  edit prompt    779  wrote   722   252.2 t/s  5.38 tokens/step  exact True
+  edit prompt    775  wrote   713   292.4 t/s  6.72 tokens/step  exact True
+  edit prompt    812  wrote   754   283.9 t/s  6.78 tokens/step  exact True
+lazy edit: 268.7 t/s over all tokens, harmonic mean 268.3
+  long prompt  55694  wrote   681   223.6 t/s  5.86 tokens/step  exact False
+  long prompt  55734  wrote   722   223.0 t/s  5.38 tokens/step  exact True
+lazy long: 223.3 t/s over all tokens, harmonic mean 223.3
+  free prompt     33  wrote   256   117.6 t/s  1.73 tokens/step
+  free prompt     39  wrote   256   130.3 t/s  1.69 tokens/step
+  free prompt     40  wrote   256   138.0 t/s  1.73 tokens/step
+  free prompt     37  wrote   256   134.8 t/s  1.70 tokens/step
+  free prompt     48  wrote   256   140.2 t/s  1.86 tokens/step
+  free prompt     55  wrote   256   143.9 t/s  1.95 tokens/step
+  free prompt     39  wrote   256   132.9 t/s  1.72 tokens/step
+  free prompt     34  wrote   256   134.7 t/s  1.70 tokens/step
+  free prompt     36  wrote   256   129.4 t/s  1.65 tokens/step
+  free prompt     39  wrote   256   134.4 t/s  1.72 tokens/step
+lazy free: 133.3 t/s over all tokens, harmonic mean 133.3

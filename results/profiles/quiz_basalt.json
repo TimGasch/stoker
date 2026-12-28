@@ -1,0 +1,122 @@
+[
+ {
+  "q": "What is 17 * 23? Answer with the number only.",
+  "answer": "391",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "What is 1024 / 32 + 7? Answer with the number only.",
+  "answer": "39",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Answer with the number only.",
+  "answer": "72",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "A shirt costs 40 euros after a 20 % discount. What was the original price in euros? Answer with the number only.",
+  "answer": "50",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "What is the capital of Australia? One word.",
+  "answer": "Canberra",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Which planet has the largest mass in our solar system? One word.",
+  "answer": "Jupiter",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "What is the chemical symbol for tungsten? Answer with the symbol only.",
+  "answer": "W",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "In which year did the Berlin Wall fall? Answer with the year only.",
+  "answer": "1989",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Wer schrieb \"Die Verwandlung\"? Nur den Nachnamen.",
+  "answer": "Kafka",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Was ist der Plural von \"das Haus\"? Nur das Wort.",
+  "answer": "Die H\u00e4user",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Translate to French: \"The cat sleeps.\" Answer with the sentence only.",
+  "answer": "Le chat dort.",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "What does this Python expression evaluate to: sum(x*x for x in range(5))? Answer with the number only.",
+  "answer": "**30**",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "What does this Python expression evaluate to: \"abcdef\"[1:4]? Answer with the string only.",
+  "answer": "**bcd**",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Write a Python function is_prime(n). Reply with one code block only.",
+  "answer": "```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n < 4:\n        return True\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    i = 5\n    while i * i <= n:\n        if n % i == 0 or n % (i + 2) == 0:\n            return False\n        i += 6\n    return True\n```",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Tom is older than Anna. Anna is older than Ben. Who is the youngest? One word.",
+  "answer": "Ben",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Answer yes or no.",
+  "answer": "Yes.\n\nThis follows from the transitive property: if all bloops are razzies, and all razzies are lazzies, then all bloops must also be lazzies.",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "How many letters \"r\" are in the word \"strawberry\"? Answer with the number only.",
+  "answer": "3",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Which number comes next: 2, 6, 12, 20, 30, ? Answer with the number only.",
+  "answer": "**42**\n\nThe pattern is n(n+1): 1\u00d72=2, 2\u00d73=6, 3\u00d74=12, 4\u00d75=20, 5\u00d76=30, **6\u00d77=42**.",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "Reply with exactly this JSON and nothing else: {\"status\": \"ok\", \"count\": 3}",
+  "answer": "{\"status\": \"ok\", \"count\": 3}",
+  "thought": 0,
+  "ok": true
+ },
+ {
+  "q": "What is the derivative of x^3 + 2x with respect to x? Answer with the expression only.",
+  "answer": "3x\u00b2 + 2",
+  "thought": 0,
+  "ok": true
+ }
+]

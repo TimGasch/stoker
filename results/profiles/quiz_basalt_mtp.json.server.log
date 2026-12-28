@@ -1,0 +1,23 @@
+experts: 4396 of 10496 in VRAM (7.55 GB), 10.79 GB in system RAM, scratch 0.68 GB
+AMD Radeon RX 7800 XT, loaded in 15.0 s, 11.71 GB on the GPU
+listening on http://127.0.0.1:18562 (one request at a time)
+prompt 39 (0 reused) in 371 ms, 3 tokens at 73.2 t/s, stop
+prompt 44 (0 reused) in 326 ms, 2 tokens at 42.4 t/s, stop
+prompt 53 (0 reused) in 398 ms, 2 tokens at 45.0 t/s, stop
+prompt 52 (0 reused) in 366 ms, 2 tokens at 49.6 t/s, stop
+prompt 33 (0 reused) in 218 ms, 2 tokens at 30.6 t/s, stop
+prompt 37 (0 reused) in 261 ms, 2 tokens at 36.4 t/s, stop
+prompt 38 (0 reused) in 243 ms, 1 tokens at 0.0 t/s, stop
+prompt 38 (0 reused) in 253 ms, 4 tokens at 55.4 t/s, stop
+prompt 35 (0 reused) in 207 ms, 2 tokens at 43.8 t/s, stop
+prompt 37 (0 reused) in 182 ms, 2 tokens at 20.4 t/s, stop
+prompt 38 (0 reused) in 201 ms, 4 tokens at 55.3 t/s, stop
+prompt 47 (0 reused) in 289 ms, 4 tokens at 67.0 t/s, stop
+prompt 44 (0 reused) in 222 ms, 3 tokens at 46.5 t/s, stop
+prompt 38 (0 reused) in 179 ms, 108 tokens at 109.6 t/s, stop
+prompt 43 (0 reused) in 264 ms, 1 tokens at 0.0 t/s, stop
+prompt 54 (0 reused) in 497 ms, 41 tokens at 107.5 t/s, stop
+prompt 44 (0 reused) in 209 ms, 1 tokens at 0.0 t/s, stop
+prompt 53 (0 reused) in 262 ms, 59 tokens at 121.6 t/s, stop
+prompt 44 (0 reused) in 219 ms, 12 tokens at 135.2 t/s, stop
+prompt 46 (0 reused) in 212 ms, 6 tokens at 93.4 t/s, stop

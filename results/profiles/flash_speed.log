@@ -1,0 +1,23 @@
+coding    own       1194 tokens at 19.18 t/s
+coding    general   1194 tokens at 20.83 t/s
+coding    current   1194 tokens at 21.90 t/s
+chat      general   1194 tokens at 26.18 t/s
+chat      current   1194 tokens at 21.22 t/s
+chat      own       1194 tokens at 24.57 t/s
+research  current   1194 tokens at 20.77 t/s
+research  own       1194 tokens at 23.56 t/s
+research  general   1194 tokens at 24.95 t/s
+tools     own        655 tokens at 15.65 t/s
+tools     general    655 tokens at 16.15 t/s
+tools     current    655 tokens at 15.72 t/s
+terminal  general   2084 tokens at 24.15 t/s
+terminal  current   2084 tokens at 24.41 t/s
+terminal  own       2084 tokens at 24.73 t/s
+
+writing t/s        own   general   current
+coding           19.18     20.83     21.90
+chat             24.57     26.18     21.22
+research         23.56     24.95     20.77
+tools            15.65     16.15     15.72
+terminal         24.73     24.15     24.41
+mean             20.87     21.78     20.37

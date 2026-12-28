@@ -1,0 +1,30 @@
+// Vision encoder: y = x * W^T + b for n tokens, optionally GELU, optionally added to y.
+// W is stored in half floats as [output tile of 64][4 inputs][64 outputs] (Vision::matrix). One workgroup: 64 outputs for 16 tokens.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer X { vec4 x[]; };       // [n][in / 4]
+layout(binding = 1, std430) readonly buffer W { f16vec4 w[]; };
+layout(binding = 2, std430) readonly buffer B { float b[]; };
+layout(binding = 3, std430) buffer Y { float y[]; };               // [n][out]
+layout(push_constant) uniform P { uint n, in4, outs, gelu, add; } p;
+void main() {
+    const uint l = gl_LocalInvocationID.x, j = gl_WorkGroupID.x * 64 + l, row = gl_WorkGroupID.y * 16;
+    if (j >= p.outs) return;
+    const uint base = gl_WorkGroupID.x * p.in4 * 64 + l;
+    uint at[16]; vec4 s[4] = vec4[4](vec4(0), vec4(0), vec4(0), vec4(0));
+    [[unroll]] for (uint i = 0; i < 16; i++) at[i] = min(row + i, p.n - 1) * p.in4;
+    for (uint k = 0; k < p.in4; k++) {
+        const vec4 v = vec4(w[base + k * 64]);
+        [[unroll]] for (uint i = 0; i < 4; i++)
+            s[i] += vec4(dot(v, x[at[4 * i] + k]), dot(v, x[at[4 * i + 1] + k]), dot(v, x[at[4 * i + 2] + k]), dot(v, x[at[4 * i + 3] + k]));
+    }
+    for (uint i = 0; i < 16; i++) {
+        if (row + i >= p.n) return;
+        float o = s[i >> 2][i & 3u] + b[j];
+        if (p.gelu != 0) o = 0.5 * o * (1.0 + tanh(0.7978845608028654 * o * (1.0 + 0.044715 * o * o)));
+        const uint d = (row + i) * p.outs + j;
+        y[d] = p.add != 0 ? y[d] + o : o;
+    }
+}

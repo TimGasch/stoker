@@ -1,0 +1,26 @@
+basalt ready 17.7
+  code_new      34 tokens    80.0 t/s  ttft 349 ms  "Here's a thinking process that leads to the sugges"
+  code_edit    947 tokens    72.7 t/s  ttft 771 ms  'The user wants to rename the variable `res` to `re'
+  code_raw    1170 tokens    79.9 t/s  ttft 1213 ms  ' - 1, ib));\n        bucket_idx.push_back(ib);\n    '
+  explain       23 tokens    73.0 t/s  ttft 306 ms  'Thinking Process:\n\n1.  **Analyze the Request:**\n  '
+  maths         43 tokens    79.1 t/s  ttft 468 ms  "Here's a thinking process that leads to the correc"
+  german        29 tokens    82.2 t/s  ttft 328 ms  "Here's a thinking process that leads to the sugges"
+  story         24 tokens    86.3 t/s  ttft 238 ms  "Here's a thinking process that could lead to the o"
+  prose_raw      7 tokens    85.6 t/s  ttft 88 ms  ' with the reign of Augustus, the first Roman Emper'
+  summarise   1732 tokens    71.3 t/s  ttft 1480 ms  'Thinking Process:\n\n1.  **Analyze the Request:**\n  '
+  shell         30 tokens    82.7 t/s  ttft 262 ms  "Here's a thinking process that leads to the sugges"
+basalt harmonic mean 79.0
+  long prompt 26620 tokens: first token after 18.6 s (1433 t/s), then 62.8 t/s
+gsq ready 17.0
+  code_new      34 tokens    98.4 t/s  ttft 209 ms  "Here's a thinking process that leads to the sugges"
+  code_edit    947 tokens    89.5 t/s  ttft 845 ms  'The user wants to rename the variable `res` to `re'
+  code_raw    1170 tokens    90.6 t/s  ttft 1031 ms  'ets - 1, ib));\n        bucket_idx.push_back(ib);\n '
+  explain       23 tokens    95.7 t/s  ttft 159 ms  'Thinking Process:\n\n1.  **Analyze the Request:**\n  '
+  maths         43 tokens    97.9 t/s  ttft 243 ms  "Here's a thinking process that leads to the correc"
+  german        29 tokens    99.3 t/s  ttft 179 ms  "Here's a thinking process that leads to the sugges"
+  story         24 tokens   100.5 t/s  ttft 141 ms  "Here's a thinking process, could lead to the story"
+  prose_raw      7 tokens   101.1 t/s  ttft 39 ms  ' with the reign of Augustus, the first Roman Emper'
+  summarise   1732 tokens    83.9 t/s  ttft 1498 ms  'Thinking Process:\n\n1.  **Analyze the Request:**\n  '
+  shell         30 tokens   100.1 t/s  ttft 146 ms  "Here's a thinking process that leads to the sugges"
+gsq harmonic mean 95.4
+  long prompt 26620 tokens: first token after 19.2 s (1383 t/s), then 74.3 t/s

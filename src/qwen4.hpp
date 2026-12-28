@@ -18,9 +18,19 @@ public:
     void warmup(uint32_t nd) override;
     const float* logits() const override { return static_cast<const float*>(logits_.map); }
     const uint32_t* argmax() const override { return static_cast<const uint32_t*>(ids_.map); }
+    uint32_t lookup_min_batch() const override { return 4; }
+    void verify_lookup(const int32_t* tokens, uint32_t count, std::vector<int32_t>& out) override;
+    void prefix(const int32_t* tokens, uint32_t n) override;
     bool has_mtp() const override { return mtp_; }
     const Gguf& file() const override { return *f_; }
     std::string usage() const override;
+    bool supports_state() const override { return true; }
+    bool state_storable() const override { return img_.empty(); }
+    bool supports_images() const override { return !fn_; }
+    void add_image(const ImageSpan& s) override;
+    size_t state_size() override;
+    void write_state(const WriteState&) override;
+    void read_state(const ReadState&) override;
     void store(const std::string& path) override;
     void load(const std::string& path) override;
     const std::vector<int32_t>& tokens() const override { return toks_; }
@@ -43,6 +53,10 @@ private:
     void ngram(uint32_t T);
     void draft_block(uint32_t src, uint32_t T, const Buffer& hid, uint32_t row, uint32_t slot, uint32_t at, uint32_t dst);   // dst = ~0u: only fill its caches
     void put_token(uint32_t slot, int32_t t);
+    // Pictures in the conversation. p0: position at which the picture starts; delta0/1: position minus cell before and behind it (mod 2^32).
+    struct Img { uint32_t at, n, gw, p0, delta0, delta1; std::shared_ptr<const std::vector<float>> data; };
+    std::vector<Img> img_; uint32_t h_end_ = 0, w_end_ = 0;
+    void rope_words(uint32_t* ctl, uint32_t end) const;        // dwords 3..10 for cells below `end`, see shaders/rope.glsl
     Bind ctl() const { return {&ctl_, uint64_t(slot_) * 256}; }
     void load_experts(const ModelOpts& o);
     void pack_piece(uint32_t il, int k, const uint8_t* src, uint32_t* dst) const; Tensor emb_own_; std::vector<uint8_t> emb_copy_;
@@ -52,9 +66,11 @@ private:
     uint32_t dbase_ = 0, depoch_ = 0; bool skip_ = false;     // window of the draft block: position of cell 0, count of moves, not fed at the moment
     void state_io(const std::function<void(const Buffer&, uint64_t, uint64_t)>& f);   // calls f(buffer, offset, bytes) for every part of the state at pos
     void step(const char* n);
-    void pass(uint32_t T, bool want, bool commit = true);   // runs the tokens at toks_[pos..pos+T); without commit they stay replayable
+    void prefill_impl(const int32_t*, uint32_t, bool scores);
+    void pass(uint32_t T, bool want, bool commit = true, bool scores = true);   // runs the tokens at toks_[pos..pos+T); without commit they stay replayable
     const Kernel& k(const std::string& n, uint32_t binds, uint32_t push, uint32_t c0, uint32_t sg, uint32_t T);   // kernel whose matrix output is fixed point (T <= 8) or half floats
     const Tensor& T_(const std::string& n) const; bool has(const std::string& n) const;
+    std::string state_id_;
     Device& d_; Ops ops_; std::unique_ptr<Gguf> f_, f2_, f3_;
     std::vector<Layer> L_; Mix head_mix_; Mat head_; const Tensor *emb_ = nullptr, *ple_ = nullptr; Buffer pkey_, pval_, pnk_, pnq_, pnc_, pconv_, pring_;
     uint64_t ple_rows_ = 0; bool cut_ = false;                  // small passes run in pieces: experts on the disk, or RX_PIECES=1 to measure what the pieces alone cost
@@ -67,8 +83,11 @@ private:
     uint32_t slot_ = 0, at_ = 0;                  // control block (position, tokens to replay) and position of the pass being recorded
     uint32_t last_ = 0, fresh_ = 0;               // as in Model: row of hh_ with the last certain hidden state, tokens the draft block has not seen with it
     Mat eh_; Mix mtp_head_; Buffer enorm_, hnorm_, etab_, hh_, h2_, me_, ecpu_; uint32_t nsub_ = 0;
-    struct Snap { Buffer b; uint32_t pos = 0, dbase = 0, epoch = 0; bool skip = false; std::vector<int32_t> toks; } snap_[SLOTS];
+    struct Snap { Buffer b; uint32_t pos = 0, dbase = 0, epoch = 0; bool skip = false; std::vector<int32_t> toks; std::vector<Img> img; } snap_[SLOTS];
     std::map<uint64_t, Device::Pieces> prec_; Buffer idh_;       // passes in pieces and the experts chosen per layer, for experts on the disk
+    bool looked_ = false;                                              // the last step was a lookup pass
+    Buffer esc_;                                                       // [layer][expert] vec4: scales of gate and of up times down; empty without blk.N.ffn_exps_scale
+    void load_expert_scales(); void feed_draft(int32_t next); void moe_activate(uint32_t il, uint32_t T, uint32_t instances);
     std::map<uint64_t, Device::Recording> rec_;  // recorded passes by token count, buffer parity, logits wanted, context bucket
     uint32_t blocks(uint32_t T, uint32_t cap) const;            // index blocks to scan, rounded up so that recordings stay valid for a while
     struct Mark { const char* n; uint64_t bytes; uint32_t s; }; std::vector<Mark> marks_;

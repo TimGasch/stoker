@@ -7,6 +7,7 @@
 namespace rx {
 struct Mat { Buffer b; uint32_t rows = 0, cols = 0, type = 0; };
 bool low_bits();
+void upload_tiles(Device& d, const Tensor& t, const Buffer& dst, uint64_t tile_bytes);
 class Ops {
 public:
     explicit Ops(Device& d) : d(d) {}

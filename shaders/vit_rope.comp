@@ -1,0 +1,18 @@
+// Vision encoder: 2D rotary embedding of queries and keys in place. Head of 72: pairs (i, i + 36); the first 18 pairs turn with the
+// patch row, the other 18 with the patch column, frequencies 10000^(-k/18). One workgroup per token.
+#version 460
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Q { float q[]; };                // [n][3 E]: queries, keys, values of all heads
+layout(binding = 1, std430) readonly buffer P2 { uvec2 pos[]; };    // [n]: row, column of the patch
+layout(push_constant) uniform P { uint e, head; } p;
+void main() {
+    const uint t = gl_WorkGroupID.x, d = p.head, h = d / 2, n = 2 * (p.e / d) * h;   // queries and keys of all heads
+    for (uint m = gl_LocalInvocationID.x; m < n; m += 64) {
+        const uint hd = m / (2 * h), qk = (m / h) & 1u, i = m % h;
+        const float c_pos = float(i < h / 2 ? pos[t].x : pos[t].y);
+        const float th = c_pos * pow(10000.0, -float(i % (h / 2)) / float(h / 2)), c = cos(th), s = sin(th);
+        const uint a = t * 3 * p.e + qk * p.e + hd * d + i;
+        const float u = q[a], v = q[a + h];
+        q[a] = u * c - v * s; q[a + h] = u * s + v * c;
+    }
+}

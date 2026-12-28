@@ -1,6 +1,7 @@
 #include "tile.hpp"
 #include "gguf.hpp"
 #include <cstring>
+#include <immintrin.h>
 #include <vector>
 namespace rx {
 void k4t64_pack(const uint8_t* src, uint64_t rows, uint64_t cols, uint32_t* dst) {
@@ -54,7 +55,59 @@ uint32_t split_of(uint32_t t, uint32_t n, uint32_t rows) { if (rows >= 12288) re
 uint32_t split_big(uint32_t n) { return n <= 3 ? n : even(n, 3, 6, 4); }
 std::string expert_tag(uint32_t t) { return t == G_Q8_0 ? "cb10" : tile_format(t)->tag; }
 uint64_t pad_cols(uint64_t c) { return (c + 255) / 256 * 256; }
+// Disk-backed Flash Next experts arrive in 64-row tiles. Write the four
+// code planes and the scales directly, including zero padding for FF=640.
+static void pack_q2_full(const uint8_t* src, uint64_t cols, uint32_t* dst) {
+    const uint64_t stride = cols / 64 * 18;
+    for (uint64_t c = 0; c < cols; c += 256) {
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst) + c / 256 * 72 * TILE;
+        const bool half = cols - c == 128;
+        if (half) std::memset(out + 32 * TILE, 0, 32 * TILE);
+        for (uint64_t r = 0; r < TILE; ++r) {
+            const uint8_t* s = src + r * stride + c / 64 * 18;
+            uint8_t* q = out + r * 16;
+            uint8_t* d = out + 64 * TILE + r * 8;
+            std::memcpy(q, s + 2, 16);
+            std::memcpy(q + 16 * TILE, s + 20, 16);
+            std::memcpy(d, s, 2);
+            std::memcpy(d + 2, s + 18, 2);
+            if (half) {
+                std::memset(d + 4, 0, 4);
+            } else {
+                std::memcpy(q + 32 * TILE, s + 38, 16);
+                std::memcpy(q + 48 * TILE, s + 56, 16);
+                std::memcpy(d + 4, s + 36, 2);
+                std::memcpy(d + 6, s + 54, 2);
+            }
+        }
+    }
+}
 void tile_pack_wide(uint32_t type, const uint8_t* src, uint64_t row0, uint64_t rows, uint64_t cols, uint32_t* dst) {
+    if (type == G_Q2_0 && rows == TILE && cols == 640) {
+        pack_q2_full(src + row0 * row_bytes(type, cols), cols, dst);
+        return;
+    }
+    // Flash Next shared experts have 640 columns. Widen Q5_0 codes to
+    // signed bytes with the original FP16 scales, padding only the last tile.
+    if (type == G_Q5_0) {
+        const uint64_t stride = row_bytes(G_Q8_0, pad_cols(cols));
+        std::vector<uint8_t> buf(stride * rows, 0);
+        for (uint64_t r = 0; r < rows; ++r) {
+            const uint8_t* s = src + (row0 + r) * row_bytes(type, cols);
+            uint8_t* q = buf.data() + r * stride;
+            for (uint64_t j = 0; j < cols / 32; ++j, s += 22, q += 34) {
+                std::memcpy(q, s, 2);
+                uint32_t high;
+                std::memcpy(&high, s + 2, 4);
+                for (int i = 0; i < 16; ++i) {
+                    q[2 + i] = uint8_t((s[6 + i] & 15) - 16 + 16 * ((high >> i) & 1));
+                    q[18 + i] = uint8_t((s[6 + i] >> 4) - 16 + 16 * ((high >> (i + 16)) & 1));
+                }
+            }
+        }
+        tile_pack(G_Q8_0, buf.data(), 0, rows, pad_cols(cols), dst);
+        return;
+    }
     if (cols % 256 == 0) { tile_pack(type, src, row0, rows, cols, dst); return; }
     const uint64_t a = row_bytes(type, cols), b = row_bytes(type, pad_cols(cols)); std::vector<uint8_t> t(b * rows, 0); for (uint64_t r = 0; r < rows; r++) std::memcpy(t.data() + r * b, src + (row0 + r) * a, a); tile_pack(type, t.data(), 0, rows, pad_cols(cols), dst);
 }
@@ -108,9 +161,24 @@ void tile_pack(uint32_t type, const uint8_t* src, uint64_t row0, uint64_t rows, 
         return;
     }
     if (type == G_NVFP4) {
-        std::memset(dst, 0, size_t(sb * 144 * TILE));
+        if (rows < TILE) std::memset(dst, 0, size_t(sb * 144 * TILE));
+        // Each 8-byte group stores codes 0..7 low and 8..15 high.
+        // Collapse adjacent nibbles, then interleave the two halves per group.
+        const auto mask = _mm256_set1_epi8(15);
+        const auto pairs = _mm256_set1_epi16(0x1001);
         for (uint64_t r = 0; r < rows; r++) for (uint64_t b = 0; b < sb; b++) {
-            uint8_t* o = reinterpret_cast<uint8_t*>(dst) + b * 144 * TILE + r * 16; for (uint64_t q = 0; q < 4; q++) { const uint8_t* s = src + r * rb + (b * 4 + q) * 36; std::memcpy(o + 4 * q, s, 4); for (uint64_t j = 0; j < 4; j++) { uint8_t c[16]; for (int i = 0; i < 8; i++) { c[i] = s[4 + 8 * j + uint64_t(i)] & 15; c[8 + i] = s[4 + 8 * j + uint64_t(i)] >> 4; } const uint32_t x[2] = {natural(c), natural(c + 8)}; std::memcpy(o + (1 + 2 * q + j / 2) * TILE * 16 + (j & 1) * 8, x, 8); } }
+            auto* o = reinterpret_cast<uint8_t*>(dst) + b * 144 * TILE + r * 16;
+            for (uint64_t q = 0; q < 4; q++) {
+                const auto* s = src + r * rb + (b * 4 + q) * 36;
+                std::memcpy(o + 4 * q, s, 4);
+                const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 4));
+                const auto lo = _mm256_maddubs_epi16(_mm256_and_si256(v, mask), pairs);
+                const auto hi = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(v, 4), mask), pairs);
+                const auto packed = _mm256_shuffle_epi32(_mm256_packus_epi16(lo, hi), 0xd8);
+                auto* d = o + (1 + 2 * q) * TILE * 16;
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d), _mm256_castsi256_si128(packed));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d + TILE * 16), _mm256_extracti128_si256(packed, 1));
+            }
         }
         return;
     }

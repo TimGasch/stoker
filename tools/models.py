@@ -3,9 +3,12 @@
   stoker check LINK                 can the engine run it, which file fits (reads only the file headers)
   stoker add LINK [--quant Q4_K_M]  check, ask, download with SHA-256, short test, remember the settings
   stoker list
-  stoker add FILE.gguf --name N     a file that is already on this PC (stays where it is)
+  stoker add FILE.gguf --name N [--mmproj FILE]   register local weights and optional projector
   stoker run NAME [--verbose]       chat in the terminal; with "question": one answer
   stoker serve NAME [--port 8080]
+  stoker run NAME --file PATH "question"     repeat --file for multiple attachments
+  stoker run|serve NAME --mmproj FILE|auto   images: in Stoker for Qwen 4 35B, else through llama.cpp
+  stoker vision NAME [--mmproj FILE | --source OWNER/REPO]  set up image input
   stoker ctx NAME [64k]             which context lengths fit / remember another one for this model
   stoker ssd NAME | free NAME       copy to the SSD / remove that copy again (the original stays)
   stoker remove NAME                delete a downloaded model (asks first)
@@ -18,6 +21,7 @@ What the engine supports is written down in tools/families.json.
 """
 import argparse, collections, ctypes, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
+import logo
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = Path(os.environ.get("STOKER_MODELS") or ROOT/"models")
@@ -264,7 +268,9 @@ def look(kv, ts, shards, ctx=None):
     if shards > fam["shards"]:
         why.append(f"split into {shards} files, the engine reads at most {fam['shards']} for this family")
     name = lambda t: TYPES.get(t, (f"type {t}",))[0]
-    bad = {name(t) for n, _, t in ts}-set(FAM["types"])
+    # Ops.load widens Q5_0 shared down projections into padded Q8_0 tiles.
+    bad = {name(t) for n, _, t in ts
+           if not (arch == "qwen4exp" and t == 6 and n.endswith(".ffn_down_shexp.weight"))} - set(FAM["types"])
     ex = {name(t) for n, _, t in ts if "_exps" in n}
     bad |= ex & set(fam.get("not_experts", ())) | (ex-set(fam["only_experts"]) if "only_experts" in fam else set())
     if bad:
@@ -483,8 +489,19 @@ def command(e, how, a, prompt=None):
         x = llama_server()
         if not x:
             raise Stop("no llama-server found; set STOKER_LLAMA_SERVER to its path")
-        return [x, "-m", src[0], "-c", str(ctx), "--host", "127.0.0.1", "--port", str(a.port), "--jinja"]
+        cmd = [x, "-m", src[0], "-c", str(ctx), "--host", "127.0.0.1", "--port", str(a.port), "--jinja"]
+        if e.get("mmproj"):
+            cmd += ["--mmproj", e["mmproj"], "--parallel", "1"]
+        if e.get("ple"):
+            ple = Path(e["ple"])
+            if not ple.is_file():
+                raise Stop(f"missing Engram file: {ple}")
+            cmd += ["--ple", str(ple), "--load-mode", "mmap", "--lazy-mode", "on",
+                    "--no-warmup", "--parallel", "1", "--cpu-moe", "--moe-cache-fit"]
+        return cmd
     c = [str(ROOT/(e.get("exe") or FAM["exe"])), how, "-m", src[0], "-c", str(ctx), "--drafts", str(e["drafts"])]
+    if getattr(a, "lookup", False):
+        c.append("--lookup")
     if e["arch"] == "qwen4exp" and ctx > 1 << 18:  # the larger automatic pass does not fit beside such a cache (E-064)
         c += ["--pass", "512"]
     if e.get("mtp"):
@@ -493,6 +510,8 @@ def command(e, how, a, prompt=None):
         c += ["--kv-bits", str(e["kv_bits"])]
     if e.get("usage") and (ROOT/e["usage"]).exists():
         c += ["--expert-usage", str(ROOT/e["usage"])]
+    if e.get("mmproj"):
+        c += ["--mmproj", e["mmproj"]]
     return c+(["--port", str(a.port)] if how == "serve" else [prompt])
 
 
@@ -576,6 +595,9 @@ def remember(a, stem, repo, x, kv, files, mtp, engine):
              kv_bits=x.get("kv_bits", 16), usage=fam.get("usage"), ram_gb=round(x["ram"]/1e9, 1), added=time.strftime("%Y-%m-%d"), tested=False)
     if fam.get("exe"):
         e["exe"] = fam["exe"]                      # this variant needs another build than the rest
+    e["embedding_length"] = kv.get(f"{x['arch']}.embedding_length")
+    if getattr(a, "mmproj", None):
+        e["vision_projector"] = str(projector_path(e, a.mmproj))
     if x.get("ssd"):
         e["ssd_level"] = True                     # reads experts from the SSD while it runs
     if engine == "stoker" and not a.no_test:
@@ -606,6 +628,12 @@ def add(a):
         mtp = sidecar(repo, files, x["arch"], kv)
     a.name = new_name(a, stem.split("/")[-1])
     todo = paths+([mtp] if mtp else [])
+    if getattr(a, "mmproj", None) == "auto":
+        from vision import choose_projector
+        proj = choose_projector(files, paths[0])
+        if not proj:
+            raise Stop("no unambiguous projector in this repository. Supply --mmproj FILE")
+        todo.append(proj)
     out = MODELS/repo.split("/")[1]
     need = sum(files[p]["size"] for p in todo if not (out/Path(p).name).exists())
     if shutil.disk_usage(ROOT).free-need < DISK_KEEP:
@@ -613,7 +641,9 @@ def add(a):
     if need and not ask(f"Download {need/1e9:.1f} GB from {repo} to {out}?", a):
         raise Stop("nothing downloaded")
     got = [str(fetch(repo, p, files[p], out)) for p in todo]
-    remember(a, stem, repo, x, kv, got[:len(paths)], got[-1] if mtp else None, engine)
+    if getattr(a, "mmproj", None) == "auto":
+        a.mmproj = got[-1]
+    remember(a, stem, repo, x, kv, got[:len(paths)], got[len(paths)] if mtp else None, engine)
 
 
 def show(a):
@@ -622,11 +652,115 @@ def show(a):
         print("no models yet; add one with: stoker add LINK")
     for n, e in r.items():
         size = sum(Path(f).stat().st_size for f in e["files"] if Path(f).exists())/1e9
-        print(f"{n:42} {e['quant']:12} {size:6.1f} GB  {e['engine']:9} ctx {e['ctx']:<7} {'on SSD ' if e.get('ssd') else ''}{'' if e['tested'] or e['engine'] != 'stoker' else 'not tested'}")
+        vision = "images " if e.get("vision_projector") and Path(e["vision_projector"]).is_file() else ""
+        print(f"{n:42} {e['quant']:12} {size:6.1f} GB  {e['engine']:9} ctx {e['ctx']:<7} {vision}{'on SSD ' if e.get('ssd') else ''}{'' if e['tested'] or e['engine'] != 'stoker' else 'not tested'}")
+
+
+class ProjectorMissing(Stop):
+    pass
+
+
+def projector_path(e, projector):
+    from vision import choose_projector, validate_projector
+    if projector == "auto" and e.get("vision_projector"):
+        projector = e["vision_projector"]
+    if projector == "auto":
+        folder = Path(e["files"][0]).parent
+        selected = choose_projector([p.name for p in folder.glob("*.gguf")], e["files"][0])
+        if not selected:
+            raise ProjectorMissing(f"missing or ambiguous projector. Use stoker vision {e.get('name', 'NAME')} --mmproj FILE or --source OWNER/REPO")
+        path = folder / selected
+    else:
+        path = Path(projector).expanduser()
+    if not path.is_file() or path.suffix.lower() != ".gguf":
+        raise Stop(f"missing GGUF projector: {path}")
+    try:
+        reader = Local(path)
+        try:
+            meta, _ = header(reader)
+        finally:
+            reader.f.close()
+        validate_projector(meta, e.get("embedding_length"))
+    except (ValueError, OSError) as exc:
+        raise Stop(str(exc)) from exc
+    return path.resolve()
+
+
+def configure_vision(a):
+    from vision import choose_projector, projector_source
+    e = entry(a.what)
+    source = a.source
+    if not source and not a.mmproj:
+        try:
+            projector_path(e, "auto")
+        except ProjectorMissing:
+            source = projector_source(e)
+    if source:
+        repo, exact = parse_link(source)
+        _, files = repo_files(repo)
+        name = exact or choose_projector(files, e["files"][0])
+        if name not in files or "mmproj" not in Path(name).name.lower():
+            raise Stop("no unique projector. Supply a direct Hugging Face mmproj link or --mmproj FILE")
+        out = MODELS / "projectors" / repo
+        out.mkdir(parents=True, exist_ok=True)
+        size = files[name]["size"]
+        if not (out / Path(name).name).exists():
+            if shutil.disk_usage(out).free < size + DISK_KEEP:
+                raise Stop("insufficient free disk space for projector")
+            if not ask(f"Download {repo}/{name} ({size/1e6:.1f} MB)?", a):
+                raise Stop("nothing downloaded")
+        projector = str(fetch(repo, name, files[name], out))
+    else:
+        projector = a.mmproj or "auto"
+    path = projector_path(e, projector)
+    entries = registry()
+    if entries.get(a.what) != e:
+        raise Stop("model entry changed during setup. Run again")
+    entries[a.what]["vision_projector"] = str(path)
+    store(entries)
+    print(f"{a.what} vision projector: {path}")
+    return path
+
+
+def native_vision(e, projector):
+    """Stoker reads images itself with Qwen 4 (not Flash Next) and a qwen3vl_merger projector without deepstack."""
+    if e.get("engine") != "stoker" or e.get("arch") != "qwen4exp":
+        return False
+    reader = Local(projector)
+    try:
+        meta, _ = header(reader)
+    finally:
+        reader.f.close()
+    return (meta.get("clip.projector_type") == "qwen3vl_merger" and meta.get("clip.vision.projection_dim") == 2048
+            and not any(meta.get("clip.vision.is_deepstack_layers") or ()))
+
+
+def vision_entry(e, projector, args=None):
+    try:
+        path = projector_path(e, projector)
+    except ProjectorMissing:
+        from vision import projector_source
+        if not args or not projector_source(e) or not (args.yes or sys.stdin.isatty()):
+            raise
+        path = configure_vision(argparse.Namespace(what=e["name"], source=projector_source(e),
+                                                  mmproj=None, yes=args.yes))
+    if native_vision(e, path):
+        return e | dict(mmproj=str(path))
+    if not llama_server():
+        raise Stop("vision for this model requires STOKER_LLAMA_SERVER or LM Studio")
+    return e | dict(engine="llama.cpp", mmproj=str(path), drafts=0,
+                    ctx=min(4096, e["ctx"]), kv_bits=16)
 
 
 def start(a):
     e = entry(a.what)
+    if a.file and not a.mmproj:
+        import attachments
+        if any(Path(f).suffix.lower() in attachments.IMAGES for f in a.file):
+            a.mmproj = "auto"
+    if a.mmproj:
+        e = vision_entry(e, a.mmproj, a)
+        print(f"Vision {'in Stoker' if e['engine'] == 'stoker' else 'via llama.cpp'}: {e['mmproj']}", file=sys.stderr)
     if (b := booked()) and not a.force:
         raise Stop(f"the GPU is in use ({b}). Wait, or add --force")
     if a.ctx:
@@ -634,7 +768,7 @@ def start(a):
     if a.do == "run":
         return talk(e, a)
     c = command(e, "serve", a)
-    print(f"{e['name']} on http://127.0.0.1:{a.port}   (stop with Ctrl+C)", flush=True)
+    print(f"Stoker {logo.VERSION}: {e['name']} on http://127.0.0.1:{a.port}   (stop with Ctrl+C)", flush=True)
     try:
         sys.exit(subprocess.run(c).returncode)
     except KeyboardInterrupt:
@@ -659,6 +793,14 @@ def free_ram():
 
 def talk(e, a):
     import chat
+    import attachments
+    pending = []
+    try:
+        for path in a.file:
+            pending.append(attachments.read_file(path))
+            attachments.check(pending, e.get("mmproj"))
+    except (ValueError, OSError) as exc:
+        raise Stop(str(exc)) from exc
     text = " ".join(a.prompt)
     if not sys.stdin.isatty():                    # type FILE | stoker run NAME "summarise this"
         sys.stdin.reconfigure(encoding="utf8", errors="replace"); text = (text+"\n\n"+sys.stdin.read()).strip()
@@ -668,16 +810,21 @@ def talk(e, a):
     if tty:
         os.system("")                             # switches the colour codes of the console on
 
-    def launch(e):
+    splash = None                                  # the start screen with the logo, for an interactive chat on a wide enough terminal
+    if not text and tty and chat.supports_color(sys.stdout):
+        if logo.fits():
+            splash = logo.Splash(sys.stdout, e["name"], e.get("quant", ""), e["ctx"])
+
+    def launch(e, quiet=False):
         if (left := free_ram()-e.get("ram_gb", 0)) < RAM_KEEP and not a.force:
             raise RuntimeError(f"needs {'at least' if e.get('ssd_level') else 'about'} {e['ram_gb']} GB of RAM, only {free_ram():.1f} GB are free and {RAM_KEEP} GB should stay free. Close other programs or take less context")
-        if tty:
+        if tty and not quiet:
             print(f"loading {e['name']} with {e['ctx']} tokens of context ...", end="", flush=True)
         try:
             port = chat.free_port()
-            s = chat.Server(command(e, "serve", argparse.Namespace(ctx=None, port=port)), port)
+            s = chat.Server(command(e, "serve", argparse.Namespace(ctx=None, port=port, lookup=getattr(a, "lookup", False))), port)
         finally:
-            if tty:
+            if tty and not quiet:
                 print("\r\x1b[K", end="", flush=True)
         if (COORD/"pc.py").exists():              # tells the measurements of this project that the GPU is in use
             subprocess.run([sys.executable, str(COORD/"pc.py"), "hold", "--who", "chat", "--what", e["name"], "--gpu", "--pid", str(s.p.pid)], capture_output=True)
@@ -689,13 +836,33 @@ def talk(e, a):
         except (Stop, argparse.ArgumentTypeError) as x:
             raise ValueError(str(x))
 
-    c = chat.Chat(launch(e), e, a, heat() if a.verbose or not text else None, launch=launch, resize=resize)
+    def vision(current):
+        try:
+            target = vision_entry(current, "auto", a)
+            if a.ctx:
+                target["ctx"] = current["ctx"]
+            return target
+        except Stop as exc:
+            raise ValueError(str(exc)) from exc
+
+    if splash:
+        splash.start()
+        try:
+            server = launch(e, quiet=True)
+        except BaseException:
+            splash.fail()
+            raise
+        splash.done(server.facts(), images=bool(e.get("mmproj")), engine=e["engine"])
+    else:
+        server = launch(e)
+    c = chat.Chat(server, e, a, heat() if a.verbose or not text else None, launch=launch, resize=resize, vision=vision)
+    c.pending, c.greeted = pending, bool(splash)
     try:
         if text:
             ok = c.ask(text)
         else:
             ok = True; c.loop()
-        if c.log and not e["tested"]:
+        if c.log and not e["tested"] and not c.e.get("mmproj"):
             r = registry(); r[e["name"]]["tested"] = True; store(r)
     except RuntimeError as x:
         raise Stop(str(x))
@@ -759,19 +926,33 @@ def remove(a):
 
 def main():
     p = argparse.ArgumentParser(prog="stoker", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("do", choices=("check", "add", "list", "run", "serve", "ctx", "ssd", "free", "remove"))
+    p.add_argument("do", choices=("check", "add", "list", "run", "serve", "ctx", "ssd", "free", "remove", "vision"))
     p.add_argument("what", nargs="?"); p.add_argument("prompt", nargs="*")
     p.add_argument("--quant"); p.add_argument("--name"); p.add_argument("--ctx", type=tokens); p.add_argument("--port", type=int, default=8080)
     p.add_argument("--temp", type=float); p.add_argument("--max", type=int); p.add_argument("--system")
+    p.add_argument("--file", action="append", default=[])
+    p.add_argument("--lookup", action="store_true", help="verify draft text from matching token sequences (greedy dense Qwen3.5 or Flash Next without MTP, or Qwen4)")
+    p.add_argument("--mmproj")
+    p.add_argument("--source")
     for x in ("--yes", "--no-test", "--force", "--best", "--verbose", "--nothink", "--hidethinking"):
         p.add_argument(x, action="store_true")
+    p.add_argument("-v", "--v", "--version", action="version", version=f"stoker {logo.VERSION}")
+    if sys.argv[1:] == ["version"]:
+        print(f"stoker {logo.VERSION}")
+        return
     a = p.parse_intermixed_args()                 # run NAME --verbose "question" works in any order
+    if a.file and a.do != "run":
+        p.error("--file requires run")
+    if a.mmproj and a.do not in ("add", "run", "serve", "vision"):
+        p.error("--mmproj requires add, run, serve or vision")
+    if a.source and (a.do != "vision" or a.mmproj):
+        p.error("--source requires vision without --mmproj")
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf8", errors="replace")
     if a.do != "list" and not a.what:
         p.error("a link or a name is missing")
     try:
-        dict(check=check, add=add, list=show, run=start, serve=start, ctx=context, ssd=ssd, free=free, remove=remove)[a.do](a)
+        dict(check=check, add=add, list=show, run=start, serve=start, ctx=context, ssd=ssd, free=free, remove=remove, vision=configure_vision)[a.do](a)
     except Stop as e:
         print("stopped:", e); sys.exit(1)
     except (RuntimeError, argparse.ArgumentTypeError) as e:

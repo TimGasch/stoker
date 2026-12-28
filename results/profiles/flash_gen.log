@@ -1,0 +1,10 @@
+coding A: 4888 prompt, 1500 answer tokens, 0 of 6 ended by themselves, 159 s
+coding B: 6316 prompt, 1500 answer tokens, 0 of 6 ended by themselves, 141 s
+chat A: 198 prompt, 1444 answer tokens, 1 of 6 ended by themselves, 111 s
+chat B: 181 prompt, 1500 answer tokens, 0 of 6 ended by themselves, 186 s
+research A: 182 prompt, 1500 answer tokens, 0 of 6 ended by themselves, 113 s
+research B: 173 prompt, 1500 answer tokens, 0 of 6 ended by themselves, 113 s
+tools A: 10569 prompt, 569 answer tokens, 12 of 12 ended by themselves, 268 s
+tools B: 12409 prompt, 672 answer tokens, 12 of 12 ended by themselves, 294 s
+terminal A: 1548 prompt, 2649 answer tokens, 5 of 12 ended by themselves, 249 s
+terminal B: 661 prompt, 2620 answer tokens, 5 of 12 ended by themselves, 223 s

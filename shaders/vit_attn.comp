@@ -1,0 +1,30 @@
+// Vision encoder: full attention of one head (72 values) of n tokens. A workgroup serves 16 queries with 4 lanes each; lane `part` takes
+// every fourth position, so the 16 lanes with the same part load the same keys and values at the same time.
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Q { vec4 q[]; };       // [n][3 E / 4]
+layout(binding = 1, std430) writeonly buffer O { vec4 o[]; };      // [n][E / 4]
+layout(push_constant) uniform P { uint n, e4; } p;
+#define H 18
+void main() {
+    const uint head = gl_WorkGroupID.x, l = gl_SubgroupInvocationID, t = gl_WorkGroupID.y * 16 + l / 4, part = l & 3u;
+    const uint S = 3 * p.e4, hb = head * H, tq = min(t, p.n - 1);
+    vec4 qv[H], a[H];
+    [[unroll]] for (uint i = 0; i < H; i++) { qv[i] = q[tq * S + hb + i] * (1.0 / sqrt(72.0)); a[i] = vec4(0); }
+    float m = -1e30, z = 0.0;
+    for (uint j = part; j < p.n; j += 4) {
+        const uint k = j * S + p.e4 + hb, v = k + p.e4;
+        float s = 0.0;
+        [[unroll]] for (uint i = 0; i < H; i++) s += dot(qv[i], q[k + i]);
+        const float nm = max(m, s), ro = exp(m - nm), r = exp(s - nm);
+        m = nm; z = z * ro + r;
+        [[unroll]] for (uint i = 0; i < H; i++) a[i] = a[i] * ro + q[v + i] * r;
+    }
+    const float mm = subgroupClusteredMax(m, 4), e = exp(m - mm), zz = subgroupClusteredAdd(z * e, 4);
+    [[unroll]] for (uint i = 0; i < H; i++) {
+        const vec4 sum = subgroupClusteredAdd(a[i] * e, 4);
+        if (part == 0 && t < p.n) o[t * p.e4 + hb + i] = sum / zz;
+    }
+}

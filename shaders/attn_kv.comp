@@ -22,7 +22,8 @@ layout(binding = 4, std430) writeonly buffer KC { float16_t kc[]; };// [head][po
 layout(binding = 5, std430) writeonly buffer VC { float16_t vc[]; };
 layout(binding = 4, std430) writeonly buffer KQ { uint kq[]; };     // [head][pos][34]
 layout(binding = 5, std430) writeonly buffer VQ { uint vq[]; };
-layout(binding = 6, std430) readonly buffer U { uint pos0, keep0, rot0, unused[13], fr[32]; };
+layout(binding = 6, std430) readonly buffer U { uint pos0, keep0, rot0, img_first, img_n, img_w, img_p0, delta0, delta1, h_end, w_end, unused[5], fr[32]; };
+#include "rope.glsl"
 layout(push_constant) uniform P { uint heads, rot, ctx; float eps, base; int off; } p;
 // Quantises x (component i = values 64i..64i+63) and returns the 4 code dwords of this group of 8 lanes; sc = scales fitted to the codes.
 uvec4 quant(vec4 x, uint l, out vec4 sc) {
@@ -41,7 +42,7 @@ void main() {
 #ifndef PLAIN
     x *= inversesqrt(subgroupAdd(dot(x, x)) / 256.0 + p.eps) * vec4(w[l], w[64 + l], w[128 + l], w[192 + l]);
     if (l < p.rot) {                                                // pairs (i, i + rot/2), rot <= 64: all in x.x
-        const uint h = p.rot / 2, i = l % h; const float th = float(int((rot0 + pos + t) * fr[i])) * 1.4629180792671596e-9, c = cos(th)   /* see rope.glsl */, s = sin(th);
+        const uint h = p.rot / 2, i = l % h; const float th = float(int(rope_position(rot0 + pos + t, i) * fr[i])) * 1.4629180792671596e-9, c = cos(th)   /* see rope.glsl */, s = sin(th);
         const float other = subgroupShuffle(x.x, l < h ? l + h : l - h);
         x.x = l < h ? x.x * c - other * s : x.x * c + other * s;
     }

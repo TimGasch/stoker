@@ -7,6 +7,8 @@ The [upstream MIT license](https://github.com/ggml-org/llama.cpp/blob/master/LIC
 - [src/codebooks.inc](src/codebooks.inc) contains repacked IQ1 and IQ2 tables from `ggml-common.h`.
 - `bench/ppl_text.txt` includes llama.cpp documentation used for perplexity measurements. The local corpus also contains OXIL and speculative decoding study excerpts. It is excluded from distribution pending verification of those excerpts.
 
+- The image encoder ([src/vision.cpp](src/vision.cpp), `shaders/vit_*.comp`) follows the computation of llama.cpp's `qwen3vl` model. No source is copied.
+
 See [Research notes](docs/RESEARCH.md) for the projects and revisions consulted.
 
 ```text
@@ -32,3 +34,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Model files
+
+No model weights are part of this repository. Sources and licences of the files used are listed in [docs/MODELS.md](docs/MODELS.md).
+
+Ternary Bonsai 2.5 27B is published by [Prism ML](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) under Apache 2.0 and is built from Qwen3.8-27B (Alibaba Cloud). Its notice asks, without making it a condition, for the attribution "Created using Bonsai by Prism ML." when the model is publicly deployed or redistributed.

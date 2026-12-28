@@ -10,6 +10,7 @@
 #include "tile.hpp"
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -35,10 +36,17 @@ Qwen4::Qwen4(Device& d, const ModelOpts& o) : d_(d), ops_(d), ex_(d) {
     const double t0 = now(); ctx = o.ctx / 4 * 4; const auto passes = [&] { PMAX = std::clamp((o.pass ? o.pass : ctx >= 32768 || fn_ ? 1024u : 512u) / 64 * 64, 64u, 1536u); }; passes(); kvq_ = o.kv_bits == 4; kvram_ = o.kv_in_ram; f_ = std::make_unique<Gguf>(o.path);
     const std::string ng = !o.ngram.empty() ? o.ngram : std::getenv("RX_NGRAM") ? std::getenv("RX_NGRAM") : "";
     if (const size_t s = o.path.find("-00001-of-"); s != std::string::npos) { std::string p = o.path; p.replace(s, 10, "-00002-of-"); const bool three = o.path.compare(s + 10, 5, "00003") == 0; if (!ng.empty() && !three) p = ng; f2_ = std::make_unique<Gguf>(p); if (three) { p = o.path; p.replace(s, 10, "-00003-of-"); f3_ = std::make_unique<Gguf>(ng.empty() ? p : ng); } } else if (!ng.empty()) f2_ = std::make_unique<Gguf>(ng);   // the n-gram table may be a file of its own
+    // Capture every shard before the disk reader can unmap it.
+    for (auto* part : {f_.get(), f2_.get(), f3_.get()}) if (part && !d_.dry) {
+        const auto path = std::filesystem::canonical(part->path());
+        state_id_ += path.string() + '\n' + std::to_string(std::filesystem::file_size(path)) + ':'
+                   + std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count()) + '\n';
+    }
     const auto num = [&](const char* k, double def = 0) { return f_->num(std::string("qwen4exp.") + k, def); }; const auto arr = [&](const char* k) -> const std::vector<double>& { return f_->kv.at(std::string("qwen4exp.") + k).nums; };
     nl_ = uint32_t(num("block_count") - num("nextn_predict_layers")); eps_ = float(num("attention.layer_norm_rms_epsilon")); base_ = float(num("rope.freq_base"));
     if (num("embedding_length") == 2560) { fn_ = true; N = 2560; W = 10240; EX = 512; USED = 10; QH = 24; NV = 48; FF = 640; FP = 768; XQ = 10240; LR = 320; passes(); }   // every reading pass goes through most experts on the disk once: longer passes read faster
     if (num("embedding_length") != N || num("hyper_connection.count") != 4 || num("hyper_connection.low_rank") != LR || num("expert_count") != EX || num("expert_used_count") != USED || num("expert_feed_forward_length") != FF || num("ssm.time_step_rank", NV) != NV || num("ssm.group_count", 16) != 16 || num("embedding_length_per_layer_input", N / 16) != N / 16 || num("attention.head_count") != QH || num("attention.head_count_kv") != 2 || num("attention.indexer.head_count") != 4 || num("attention.indexer.key_length") != 128 || num("attention.indexer.top_k") != 2048 || num("ssm.state_size") != 128 || num("rope.dimension_count") != 64) throw std::runtime_error("this Qwen 4 variant has other dimensions than the 35B-A3B and Qwen3.8 Flash Next");
+    if (auto i = f_->kv.find("qwen4exp.rope.dimension_sections"); i != f_->kv.end() && i->second.nums.size() >= 3) { h_end_ = 3 * uint32_t(i->second.nums[1]); w_end_ = 3 * uint32_t(i->second.nums[2]); }
     ple_layer_ = uint32_t(arr("ple.layers").at(0)); ple_eos_ = int32_t(num("ple.eos_token_id")); for (int i = 0; i < 16; i++) { hoff_[i] = uint64_t(arr("ple.head_offsets").at(size_t(i))); hsize_[i] = uint64_t(arr("ple.head_vocab_sizes").at(size_t(i))); } for (int i = 0; i < 3; i++) mult_[i] = uint64_t(arr("ple.layer_multipliers").at(size_t(i)));
     emb_ = &T_("token_embd.weight"); ple_ = &T_("per_layer_token_embd.weight"); vocab = uint32_t(emb_->ne[1]); uint64_t& wb = stats.weight_bytes;
     const auto mat = [&](const std::string& n) { return ops_.load(T_(n), wb); }; const auto vec = [&](const std::string& n) { return ops_.load_f32(T_(n), wb); }; const auto half = [&](const std::string& n) { return ops_.load_f16(T_(n), wb); };
@@ -64,7 +72,7 @@ Qwen4::Qwen4(Device& d, const ModelOpts& o) : d_(d), ops_(d), ex_(d) {
     { const std::string p = "blk." + std::to_string(ple_layer_) + ".ple_"; pkey_ = half(p + "key.weight"); pval_ = half(p + "value.weight"); pnk_ = vec(p + "norm_key.weight"); pnq_ = vec(p + "norm_query.weight"); pnc_ = vec(p + "norm_conv.weight"); pconv_ = vec(p + "conv1d.weight"); pring_ = dev(uint64_t(RING) * W * 4); }
     if (mtp_) {
         const std::string p = "blk." + std::to_string(nl_) + ".nextn."; eh_ = mat(p + "eh_proj.weight"); enorm_ = vec(p + "enorm.weight"); hnorm_ = vec(p + "hnorm.weight"); mtp_head_ = {mat(p + "hc_head_down.weight"), mat(p + "hc_head_up.weight"), vec(p + "hc_head_norm.weight"), {}};
-        nsub_ = emb_->type == G_Q4_K || emb_->type == G_Q5_K || emb_->type == G_BF16 ? 65536 : 0; etab_ = dev(std::max<uint64_t>(256, nsub_ * row_bytes(emb_->type, N))); if (nsub_) d_.upload(etab_, emb_->data, nsub_ * row_bytes(emb_->type, N)); wb += etab_.size;
+        nsub_ = emb_->type == G_Q4_K || emb_->type == G_Q5_K || emb_->type == G_BF16 || emb_->type == G_Q8_0 ? 65536 : 0; etab_ = dev(std::max<uint64_t>(256, nsub_ * row_bytes(emb_->type, N))); if (nsub_) d_.upload(etab_, emb_->data, nsub_ * row_bytes(emb_->type, N)); wb += etab_.size;
         hh_ = dev(uint64_t(PMAX + 1) * W * 4); h2_ = dev(uint64_t(TMAX) * W * 4); me_ = dev(uint64_t(PMAX) * N * 4); ecpu_ = d_.alloc(uint64_t(PTOK + PMAX) * N * 4, Mem::DeviceMapped);
     }
     const uint64_t T = PMAX; const struct { Buffer* b; uint64_t n; } B[] = {{&res_, T * W * 4}, {&y_, T * N * 4}, {&inj_, T * 320 * 4}, {&inr_, T * 16}, {&z_, fn_ ? T * NV * 128 * 4 : 256}, {&xn_, T * W * 4}, {&g_, T * W * 4}, {&cf_, T * N * 4}, {&xw_, T * W * 2}, {&xws_, T * W / 4}, {&xl_, T * 512}, {&xls_, T * 64}, {&xm_, T * N * 2}, {&xms_, T * N / 4}, {&xo_, T * QH * 512}, {&xos_, T * QH * 64},
@@ -72,7 +80,26 @@ Qwen4::Qwen4(Device& d, const ModelOpts& o) : d_(d), ops_(d), ex_(d) {
         {&sc_, std::max<uint64_t>(64u << 20, 8ull * (ctx / 4 + 1) * 4)}, {&hist_, 512 * 8192}, {&st_, T * 8}, {&list_, T * 512 * 4}, {&key_, T * W * 4}, {&val_, T * N * 4}, {&lg_, uint64_t(TMAX) * vocab * 4}, {&am_, TMAX * 512}, {&pq_, T * XQ * 4}, {&pc_, T * W * 4}, {&qh_, T * 1024}, {&slist_, T * USED * 4}, {&unit_, (T * USED / 16 + EX) * 16}, {&args_, 256}, {&map_, 256ull * (ctx / 128 + 2) * 4}};
     for (auto& b : B) *b.b = dev(b.n);
     em_ = d_.alloc(T * N * 4, Mem::DeviceMapped); pe_ = d_.alloc(T * N * 4, Mem::DeviceMapped); ctl_ = d_.alloc(16 * 256, Mem::DeviceMapped); std::memset(ctl_.map, 0, ctl_.size); for (uint32_t i = 0; i < 16; i++) write_rope(static_cast<char*>(ctl_.map) + i * 256, base_, 64); logits_ = d_.alloc(uint64_t(TMAX) * vocab * 4, Mem::HostRead); ids_ = d_.alloc((PTOK + PMAX) * 4, Mem::HostRead);
-    idh_ = d_.alloc(uint64_t(nl_) * TMAX * USED * 4, Mem::HostRead); load_experts(o); reset(); stats.load_s = now() - t0;
+    idh_ = d_.alloc(uint64_t(nl_) * TMAX * USED * 4, Mem::HostRead); load_expert_scales(); load_experts(o); reset(); stats.load_s = now() - t0;
+}
+// Experts in NVFP4 (converted Basalt files) carry one scale per expert and matrix: [4, experts] = gate, up, down, 0 for every layer.
+void Qwen4::load_expert_scales() {
+    if (!has("blk.0.ffn_exps_scale.weight")) return;
+    if (fn_) throw std::runtime_error("expert scales are only supported for the 35B-A3B");
+    std::vector<float> v(size_t(L_.size()) * EX * 4, 0.0f), t(size_t(EX) * 4);
+    for (uint32_t i = 0; i < L_.size(); i++) {
+        const Tensor& s = T_("blk." + std::to_string(i) + ".ffn_exps_scale.weight");
+        if (s.ne.size() != 2 || s.ne[0] != 4 || s.ne[1] != EX || s.type != G_F32) throw std::runtime_error(s.name + ": shape or type");
+        if (d_.dry) continue;
+        std::memcpy(t.data(), s.data, t.size() * 4);
+        for (uint32_t e = 0; e < EX; e++) { v[(size_t(i) * EX + e) * 4] = t[e * 4]; v[(size_t(i) * EX + e) * 4 + 1] = t[e * 4 + 1] * t[e * 4 + 2]; }
+    }
+    esc_ = d_.alloc(v.size() * 4, Mem::Device); d_.upload(esc_, v.data(), v.size() * 4); stats.weight_bytes += esc_.size;
+}
+// silu(gate) * up of every expert instance, ready for the down projection.
+void Qwen4::moe_activate(uint32_t il, uint32_t T, uint32_t instances) {
+    if (!esc_.h) { d_.dispatch(k(fk("moe_act"), 3, 0, 0, 0, T), {{&ye_}, {&xe_}, {&xes_}}, nullptr, instances); return; }
+    const uint32_t first = il * EX; d_.dispatch(k("moe_act_sc", 5, 4, 0, 0, T), {{&ye_}, {&xe_}, {&xes_}, {&id_}, {&esc_}}, &first, instances);
 }
 void Qwen4::load_experts(const ModelOpts& o) {
     const uint32_t ne = uint32_t(L_.size()); Experts::Spec E; E.per = EX; E.used = USED; E.areas = 2; E.fixed = ne - nl_;   // the draft block runs several times per step: its experts stay in VRAM
@@ -115,12 +142,25 @@ void Qwen4::pack_piece(uint32_t il, int k, const uint8_t* src, uint32_t* dst) co
     if (k == 2) for (uint64_t r = 0; r < N / 64; r++) tile_pack_wide(l.dn_type, src, r * 64, 64, FF, dn + r * td);
 }
 Mat Qwen4::load_up8(const Tensor& t, uint64_t& bytes) {
-    if (t.type != G_Q8_0 || t.ne[0] != LR || t.ne[1] != W) throw std::runtime_error(t.name + ": only 8 bits (Q8_0) are supported here");
+    if (t.type == G_BF16 && t.ne[0] == LR && t.ne[1] == W) {
+        Mat m; m.rows = W; m.cols = LR; m.type = t.type;
+        m.b = d_.alloc(t.bytes, Mem::Device); bytes += m.b.size;
+        if (!d_.dry) {
+            std::vector<uint8_t> v(t.bytes);
+            for (size_t r = 0; r < W; ++r) for (size_t c = 0; c < LR; c += 8) {
+                const size_t dst = (r / 64 * LR + c) * 64 + (r % 64) * 8;
+                std::memcpy(v.data() + 2 * dst, t.data + 2 * (r * LR + c), 16);
+            }
+            d_.upload(m.b, v.data(), v.size());
+        }
+        return m;
+    }
+    if (t.type != G_Q8_0 || t.ne[0] != LR || t.ne[1] != W) throw std::runtime_error(t.name + ": expected Q8_0 or BF16 Flash Next up projection");
     Mat m; m.rows = W; m.cols = LR; m.type = t.type; m.b = d_.alloc(up8_bytes(W, LR), Mem::Device); bytes += m.b.size; if (d_.dry) return m; std::vector<uint8_t> v(up8_bytes(W, LR)); up8_pack(t.data, W, LR, v.data()); d_.upload(m.b, v.data(), v.size()); return m;
 }
 Qwen4::~Qwen4() {
     if (std::getenv("RX_STATS") && n_pass_) std::fprintf(stderr, "pieces: %llu passes of %.0f pieces, per pass %.3f ms on the GPU incl. submitting and waiting, %.3f ms for experts from the disk\n", (unsigned long long)n_pass_, double(n_piece_) / double(n_pass_), t_piece_ / double(n_pass_) * 1e3, t_need_ / double(n_pass_) * 1e3);
-    for (auto& r : rec_) d_.free(r.second); for (auto& r : prec_) d_.free(r.second); d_.free(idh_);
+    for (auto& r : rec_) d_.free(r.second); for (auto& r : prec_) d_.free(r.second); d_.free(idh_); d_.free(esc_);
     const auto fm = [&](Mat& m) { d_.free(m.b); }; const auto fx = [&](Mix& m) { fm(m.di); fm(m.up); d_.free(m.gamma); d_.free(m.inj); };
     for (auto& l : L_) { fx(l.a); fx(l.f); for (Mat* m : {&l.qkvz, &l.z, &l.ba, &l.out, &l.q, &l.k, &l.v, &l.sg, &l.su, &l.sd}) fm(*m); for (Buffer* b : {&l.conv, &l.dt, &l.sa, &l.ng, &l.al, &l.be, &l.st_c, &l.st_s, &l.nq, &l.nk, &l.kc, &l.vc, &l.ik, &l.iq, &l.ink, &l.inq, &l.ring, &l.pk, &l.router}) d_.free(*b); for (int j = 0; j < 2; j++) for (Buffer* b : {&l.xq[j], &l.co[j], &l.ab[j]}) d_.free(*b); }
     fx(head_mix_); fm(head_); for (auto& s : snap_) d_.free(s.b);
@@ -128,9 +168,9 @@ Qwen4::~Qwen4() {
 }
 void Qwen4::step(const char* n) { d_.barrier(); if (profile) { marks_.push_back({n, ops_.read, d_.stamp()}); ops_.read = 0; } }
 void Qwen4::reset() {
-    last_ = fresh_ = 0; if (mtp_) { d_.begin(); d_.fill(hh_, 0); d_.submit(); }
+    last_ = looked_ = false; fresh_ = 0; if (mtp_) { d_.begin(); d_.fill(hh_, 0); d_.submit(); }
     if (std::getenv("RX_DEBUG_DIRTY")) { static uint32_t v = 0x3c003c00; d_.begin(); for (auto& l : L_) if (l.attn) for (Buffer* b : {&l.kc, &l.vc, &l.pk, &l.ring}) d_.fill(*b, v); for (Buffer* b : {&pring_, &sc_, &list_, &st_}) d_.fill(*b, v); d_.submit(); v ^= 0x04000400; }   // finds reads of unwritten memory
-    pos = keep_ = dbase_ = 0; skip_ = false; depoch_++; toks_.clear(); d_.begin(); for (auto& l : L_) if (!l.attn) { d_.fill(l.st_c, 0); d_.fill(l.st_s, 0); } d_.fill(hist_, 0); d_.submit(); }
+    pos = keep_ = dbase_ = 0; skip_ = false; depoch_++; toks_.clear(); img_.clear(); d_.begin(); for (auto& l : L_) if (!l.attn) { d_.fill(l.st_c, 0); d_.fill(l.st_s, 0); } d_.fill(hist_, 0); d_.submit(); }
 
 const Kernel& Qwen4::k(const std::string& n, uint32_t binds, uint32_t push, uint32_t c0, uint32_t sg, uint32_t T) { return ops_.get(n, {binds, push, T > TMAX ? std::vector<uint32_t>{c0, 0, 0, 0, 0, 0, 0, 0, 0, 1} : std::vector<uint32_t>{c0}, sg}); }
 // Hyper-connection mixer. what: bit 0 adds the previous block output y_ into the streams first, bit 1 mixes. Result: cf_ (f32) and xm_ (matrix input).
@@ -138,7 +178,7 @@ void Qwen4::mix(const Mix& m, uint32_t T, uint32_t what) {
     struct { float eps; uint32_t is, io; } p{eps_, fn_ ? 4u : T > TMAX ? 320u : 260u, fn_ ? 0u : 256u}; d_.dispatch(k(fk("hc_norm"), 7, 12, what, 64, T), {{&res_}, {&y_}, {fn_ ? &inr_ : &inj_}, {&m.gamma}, {&xn_}, {&xw_}, {&xws_}}, &p, 4, T); step("hc"); if (!(what & 2)) return;
     if (fn_) {
         if (m.inj.h) { struct { uint32_t K, s; } pi{W, 4}; d_.dispatch(ops_.get("mv_f32", {3, 8, {}, 64}), {{&m.inj}, {&xn_}, {&inr_}}, &pi, 4, T); }
-        ops_.mul(m.di, xw_, xws_, inj_, T); step("hc"); d_.dispatch(k("hc_up_fn", 6, 4, 0, 64, T), {{&m.up.b}, {&inj_}, {&xn_}, {&cf_}, {&xm_}, {&xms_}}, &m.di.rows, N / 64, T); step("hc"); return;
+        ops_.mul(m.di, xw_, xws_, inj_, T); step("hc"); d_.dispatch(k(m.up.type == G_BF16 ? "hc_up_bf_fn" : "hc_up_fn", 6, 4, 0, 64, T), {{&m.up.b}, {&inj_}, {&xn_}, {&cf_}, {&xm_}, {&xms_}}, &m.di.rows, N / 64, T); step("hc"); return;
     }
     ops_.mul(m.di, xw_, xws_, inj_, T); step("hc"); static const bool split = std::getenv("RX_HC_SPLIT") != nullptr;
     if (T <= TMAX && !split && (m.up.type == G_Q6_K || m.up.type == G_Q5_K || m.up.type == G_Q4_K) && m.up.cols == 256 && m.up.rows == W) {
@@ -198,11 +238,11 @@ void Qwen4::moe(Layer& l, uint32_t il, uint32_t T) {
             struct { uint32_t rows, sb, first, off, per; } p{rows, K / 256, il * EX, off, per}; const uint32_t split = split_big(K / 256); const Buffer* g = ops_.book(type, true); std::vector<Bind> v{{&ex_.table2}, {&xb}, {&slist_}, {&unit_}, {&y, yo}}; if (g) v.push_back({g});
             d_.dispatch_indirect(ops_.get("mm_moe_" + expert_tag(type), {g ? 6u : 5u, 20, {split, 32 * split}, 32}), v, &p, args_, arg); };
         big(l.gu_type, 2 * FF, N, 0, USED, xm_, ye_, two ? 24 : 0); if (two) big(l.up_type, 2 * FF, N, uint32_t(g_bytes_[il]), USED, xm_, ye_, 24, FF * 4); ops_.mul(l.sd, xo_, xos_, y3_, T); step("experts gate+up");
-        d_.dispatch(k(fk("moe_act"), 3, 0, 0, 0, T), {{&ye_}, {&xe_}, {&xes_}}, nullptr, n); step("moe route"); big(l.dn_type, N, FP, uint32_t(gu_bytes_[il]), 1, xe_, yd_, 12); step("experts down");
+        moe_activate(il, T, n); step("moe route"); big(l.dn_type, N, FP, uint32_t(gu_bytes_[il]), 1, xe_, yd_, 12); step("experts down");
         d_.dispatch(ops_.get(fk("moe_sum"), {4, 0, {}, 0}), {{&yd_}, {&wt_}, {&y3_}, {&y_}}, nullptr, T); step("moe route"); return;
     }
     ex(l.gu_type, two ? FF : 2 * FF, N, 0, USED, xm_, xms_, ye_, 2 * FF); if (two) ex(l.up_type, FF, N, uint32_t(g_bytes_[il]), USED, xm_, xms_, ye_, 2 * FF, FF * 4); ops_.mul(l.sd, xo_, xos_, y3_, T); ops_.read += T * USED * gu_bytes_[il]; step("experts gate+up");
-    d_.dispatch(k(fk("moe_act"), 3, 0, 0, 0, T), {{&ye_}, {&xe_}, {&xes_}}, nullptr, T * USED); step("moe route");
+    moe_activate(il, T, T * USED); step("moe route");
     ex(l.dn_type, N, FP, uint32_t(gu_bytes_[il]), 1, xe_, xes_, yd_); ops_.read += uint64_t(T) * USED * tile_format(l.dn_type)->bytes * N * (FP / 256); step("experts down");
     d_.dispatch(ops_.get(fk("moe_sum"), {4, 0, {}, 0}), {{&yd_}, {&wt_}, {&y3_}, {&y_}}, nullptr, T); step("moe route");
 }
@@ -235,9 +275,21 @@ void Qwen4::draft_room(uint32_t T) {
     const uint32_t by = (n - RING) / RING * RING, rest = n - by; const uint64_t cell = kvq_ ? 136 : 512; if (rest > by) throw std::runtime_error("draft window too small for this pass size");
     d_.begin(); for (Buffer* b : {&l.kc, &l.vc}) for (uint64_t h = 0; h < 2; h++) d_.copy(*b, *b, rest * cell, (h * l.cap + by) * cell, h * l.cap * cell); d_.copy(l.pk, l.pk, std::max<uint64_t>(256, uint64_t(rest / 4) * 256), uint64_t(by / 4) * 256, 0); d_.submit(); dbase_ += by; depoch_++;
 }
-void Qwen4::draft_slot(uint32_t slot, uint32_t p) { auto* u = static_cast<uint32_t*>(ctl_.map) + slot * 64; u[0] = p - dbase_; u[1] = 0; u[2] = dbase_; }
+void Qwen4::draft_slot(uint32_t slot, uint32_t p) { auto* u = static_cast<uint32_t*>(ctl_.map) + slot * 64; u[0] = p - dbase_; u[1] = 0; u[2] = dbase_; rope_words(u, ~0u); }
+void Qwen4::add_image(const ImageSpan& s) {
+    const uint32_t n = s.gw * s.gh;
+    if (fn_ || !n || !s.data || s.data->size() != size_t(n) * N) throw std::runtime_error("the image projector does not belong to this model");
+    if (s.at < pos || (!img_.empty() && s.at < img_.back().at + img_.back().n) || s.at + n > ctx) throw std::runtime_error("image out of place or context full");
+    const uint32_t d0 = img_.empty() ? 0 : img_.back().delta1;
+    img_.push_back({s.at, n, s.gw, s.at + d0, d0, d0 + std::max(s.gw, s.gh) - n, s.data});
+}
+void Qwen4::rope_words(uint32_t* u, uint32_t end) const {
+    const Img* g = nullptr; for (const auto& i : img_) if (i.at < end) g = &i;
+    const uint32_t w[8] = {g ? g->at : 0, g ? g->n : 0, g ? g->gw : 1, g ? g->p0 : 0, g ? g->delta0 : 0, g ? g->delta1 : 0, h_end_, w_end_};
+    std::memcpy(u + 3, w, sizeof w);
+}
 void Qwen4::draft_block(uint32_t src, uint32_t T, const Buffer& hid, uint32_t row, uint32_t slot, uint32_t at, uint32_t dst) {
-    slot_ = slot; at_ = at - dbase_; Layer& l = L_[nl_]; const bool P = T > TMAX; struct { uint32_t n, nsub, src; } pe{N, nsub_, src}; d_.dispatch(ops_.get(emb_->type == G_BF16 ? "embed_bf" : emb_->type == G_Q5_K ? "embed_q5" : "embed", {4, 12, {}, 64}), {{&etab_}, {&ids_}, {&ecpu_}, {&me_}}, &pe, 1, T); d_.barrier();
+    slot_ = slot; at_ = at - dbase_; Layer& l = L_[nl_]; const bool P = T > TMAX; struct { uint32_t n, nsub, src; } pe{N, nsub_, src}; d_.dispatch(ops_.get(emb_->type == G_BF16 ? "embed_bf" : emb_->type == G_Q5_K ? "embed_q5" : emb_->type == G_Q8_0 ? "embed_q8" : "embed", {4, 12, {}, 64}), {{&etab_}, {&ids_}, {&ecpu_}, {&me_}}, &pe, 1, T); d_.barrier();
     d_.dispatch(k("hc_in", 6, 4, 0, 0, T), {{&me_}, {&hid, uint64_t(row) * W * 4}, {&enorm_}, {&hnorm_}, {&xw_}, {&xws_}}, &eps_, T); d_.barrier();
     if (P) ops_.mul(eh_, xw_, xws_, res_, T * 4); else for (uint32_t c = 0, n; c < T * 4; c += n) { n = T * 4 - c >= 8 ? 8 : 4; ops_.mul_at(eh_, {&xw_, uint64_t(c) * 8192}, {&xws_, uint64_t(c) * 1024}, {&res_, uint64_t(c) * N * 4}, n); }
     step("draft"); mix(l.a, T, 2); if (dst == ~0u) { qsa(l, T, true); return; }
@@ -245,16 +297,19 @@ void Qwen4::draft_block(uint32_t src, uint32_t T, const Buffer& hid, uint32_t ro
     ops_.mul_at(head_, {&xm_, uint64_t(T - 1) * N * 2}, {&xms_, uint64_t(T - 1) * N / 4}, {&lg_}, 1, nsub_); step("draft");
     struct { uint32_t n, dst; } pm{nsub_, dst}; d_.dispatch(ops_.get("argmax", {3, 8, {0}, 64}), {{&lg_}, {&am_}, {&ids_}}, &pm, (nsub_ + 4095) / 4096, 1); d_.barrier(); d_.dispatch(ops_.get("argmax", {3, 8, {1}, 64}), {{&lg_}, {&am_}, {&ids_}}, &pm, 1, 1); step("draft");
 }
-void Qwen4::pass(uint32_t T, bool want, bool commit) {
+void Qwen4::pass(uint32_t T, bool want, bool commit, bool scores) {
     // Counts decay with the text during prefill too; the first small pass after it rearranges until the placement fits the end of the prompt.
     ex_.before(T, T <= TMAX);
     const double t0 = now(); const bool P = T > TMAX; const uint64_t rb = row_bytes(emb_->type, N); std::vector<std::thread> th; const uint32_t nt = P ? 4 : 1; slot_ = 0; at_ = pos; static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = keep_;
-    const auto rows = [&](uint32_t w) { std::vector<float> e(N); for (uint32_t i = w; i < T; i += nt) { dequant_row(emb_->type, emb_->data + uint64_t(toks_[pos + i]) * rb, e.data(), N); std::memcpy(static_cast<float*>(em_.map) + i * N, e.data(), N * 4); } };
+    // A pass holds either text or (part of) one picture, see prefill_impl.
+    const Img* im = nullptr; for (const auto& g : img_) if (pos >= g.at && pos < g.at + g.n) im = &g;
+    rope_words(static_cast<uint32_t*>(ctl_.map), pos + T);
+    const auto rows = [&](uint32_t w) { std::vector<float> e(N); for (uint32_t i = w; i < T; i += nt) { if (im) { std::memcpy(static_cast<float*>(em_.map) + i * N, im->data->data() + size_t(pos + i - im->at) * N, N * 4); continue; } dequant_row(emb_->type, emb_->data + uint64_t(toks_[pos + i]) * rb, e.data(), N); std::memcpy(static_cast<float*>(em_.map) + i * N, e.data(), N * 4); } };
     if (P) for (uint32_t w = 0; w < nt; w++) th.emplace_back(rows, w); else rows(0);
     ngram_rows(T); for (auto& x : th) x.join();
-    const bool keepable = !P && !profile && !std::getenv("RX_DUMP"); Device::Recording* old = nullptr; const uint64_t key = uint64_t(blocks(T, ctx)) << 24 | uint64_t(last_) << 12 | uint64_t(commit && !skip_) << 9 | T << 4 | cur_ << 1 | uint32_t(want);
+    const bool keepable = !P && !profile && !std::getenv("RX_DUMP"); Device::Recording* old = nullptr; const uint64_t key = uint64_t(blocks(T, ctx)) << 24 | uint64_t(mtp_ ? last_ : 0) << 12 | uint64_t(scores) << 10 | uint64_t(commit && !skip_ && !im) << 9 | uint64_t(commit) << 8 | T << 4 | cur_ << 1 | uint32_t(want);
     if (keepable) { auto i = rec_.find(key); if (i != rec_.end()) old = &i->second; else if (rec_.size() > 64) { for (auto& r : rec_) d_.free(r.second); rec_.clear(); } }
-    const bool feed = mtp_ && commit && !skip_; if (feed) { draft_room(T); draft_slot(15, pos); }
+    const bool feed = mtp_ && commit && !skip_ && !im; if (feed) { draft_room(T); draft_slot(15, pos); }
     if (feed) for (uint32_t i = 0; i < T; i++) put_token((P ? PTOK : TOK) + i, toks_[pos + i]);
     // With experts on the disk a small pass runs in pieces: after the router of a layer the CPU brings the chosen experts.
     const bool pieces = cut_ && !P; if (pieces && mtp_) throw std::runtime_error("experts on the disk: the draft block cannot be used");
@@ -276,7 +331,7 @@ void Qwen4::pass(uint32_t T, bool want, bool commit) {
     }
     if (mtp_) { mix(head_mix_, T, 1); d_.copy(res_, hh_, uint64_t(T) * W * 4, 0, W * 4); step("hc"); }   // the draft block reads the residual streams
     uint32_t nl = T;
-    if (!P || want) {
+    if (scores && (!P || want)) {
         mix(head_mix_, T, mtp_ ? 2 : 3); if (P) { nl = 1; const uint32_t nb = N / 32; d_.dispatch(ops_.get("quant_x", {3, 4, {0}, 64}), {{&cf_, uint64_t(T - 1) * N * 4}, {&xm_}, {&xms_}}, &nb, (nb + 63) / 64); d_.barrier(); }   // logits of the last token only
         ops_.mul(head_, xm_, xms_, lg_, nl); step("lm head");
         struct { uint32_t n, dst; } pm{vocab, 0}; d_.dispatch(ops_.get("argmax", {3, 8, {0}, 64}), {{&lg_}, {&am_}, {&ids_}}, &pm, (vocab + 4095) / 4096, nl); d_.barrier(); d_.dispatch(ops_.get("argmax", {3, 8, {1}, 64}), {{&lg_}, {&am_}, {&ids_}}, &pm, 1, nl); if (want) d_.copy(lg_, logits_, uint64_t(nl) * vocab * 4); step("argmax");
@@ -297,20 +352,67 @@ void Qwen4::eval(const int32_t* tok, uint32_t T, bool want) {
     toks_.resize(pos); for (uint32_t i = 0; i < T; i++) { if (tok[i] < 0 || uint32_t(tok[i]) >= vocab) throw std::runtime_error("token out of range"); toks_.push_back(tok[i]); }
     pass(T, want);
 }
-void Qwen4::prefill(const int32_t* t, uint32_t n) {
-    if (!n || pos + n > ctx) throw std::runtime_error("prefill: empty prompt or context full"); double g = 0; const double t0 = now(); for (uint32_t i = 0; i < n; i++) if (t[i] < 0 || uint32_t(t[i]) >= vocab) throw std::runtime_error("token out of range");
+void Qwen4::verify_lookup(const int32_t* tokens, uint32_t count, std::vector<int32_t>& out) {
+    if (!lookup_min_batch() || (count != 4 && count != 8) || count > ctx - pos)
+        throw std::runtime_error("invalid Qwen4 or Flash Next lookup pass");
+    const uint32_t start = pos;
+    // The draft block is brought up to date before the first pass of a run of lookups only: feeding it in every pass cost more
+    // than it brought. In a longer run the older tokens are dropped and its window starts anew at the next speculate().
+    uint32_t fed = 0;
+    if (mtp_) { if (!looked_) { feed_draft(tokens[0]); fed = 1; } else if (fresh_) skip_ = true; }
+    toks_.resize(pos);
+    toks_.insert(toks_.end(), tokens, tokens + count);
+    pass(count, false, false);
+    uint32_t accepted = 0;
+    while (accepted < count) {
+        const int32_t x = int32_t(argmax()[accepted++]);
+        out.push_back(x);
+        if (accepted == count || x != tokens[accepted]) break;
+    }
+    pos = start + accepted;
+    toks_.resize(pos);
+    keep_ = last_ = accepted;
+    // As after speculate(): these tokens wait for the draft block together with the next one.
+    if (mtp_) for (uint32_t i = fed; i < accepted; i++) put_token(TOK + i - fed, tokens[i]);
+    fresh_ = mtp_ ? accepted - fed : 0; looked_ = true;
+}
+// Gives the draft block the tokens it has not seen yet, `next` last, without drafting: only its keys and values are written.
+void Qwen4::feed_draft(int32_t next) {
+    const uint32_t m = fresh_; put_token(TOK + m, next);
+    if (skip_) { skip_ = false; dbase_ = pos - m; depoch_++; fresh_ = 0; }
+    draft_room(m + 1); at_ = pos - dbase_; const uint64_t key = 1ull << 62 | uint64_t(last_) << 12 | m << 4; uint32_t sl = 0;
+    auto old = rec_.find(key); const bool rec = old == rec_.end() || profile; if (rec) { if (profile) d_.begin(); else d_.begin_static(); d_.stamp(); }
+    for (uint32_t done = 0; done <= m;) { const uint32_t c = batch(m + 1 - done), s = ++sl; draft_slot(s, pos - m + done); if (rec) draft_block(TOK + done, c, hh_, last_ - m + done, s, pos - m + done, ~0u); done += c; }
+    if (!rec) { d_.replay(old->second); return; }
+    d_.stamp(); d_.submit(); if (!profile) { rec_[key] = d_.recording(); return; }
+    uint32_t q = 0; for (auto& x : marks_) { auto& y = prof["draft"]; y.first += d_.between(q, x.s); y.second += x.bytes; q = x.s; } marks_.clear();
+}
+void Qwen4::prefill(const int32_t* t, uint32_t n) { prefill_impl(t, n, true); }
+void Qwen4::prefix(const int32_t* t, uint32_t n) { prefill_impl(t, n, false); }
+void Qwen4::prefill_impl(const int32_t* t, uint32_t n, bool scores) {
+    if (!n || pos + n > ctx) throw std::runtime_error("prefill: empty prompt or context full");
+    if (looked_) { if (fresh_ || skip_) { skip_ = false; dbase_ = pos; depoch_++; } looked_ = false; }   // tokens of a lookup run the draft block never got
+    double g = 0; const double t0 = now(); for (uint32_t i = 0; i < n; i++) if (t[i] < 0 || uint32_t(t[i]) >= vocab) throw std::runtime_error("token out of range");
+    // Text and pictures take their inputs and positions differently: cut at every border.
+    for (const auto& im : img_) for (const uint32_t border : {im.at, im.at + im.n}) if (border > pos && border - pos < n) {
+        const uint32_t c = border - pos; prefill_impl(t, c, false); g = gpu_s; prefill_impl(t + c, n - c, scores); gpu_s += g; cpu_s = now() - t0 - gpu_s; return;
+    }
     if (keep_ && n > TMAX) { eval(t, 1); g += gpu_s; t++; n--; }
     // Far from the end of a long prompt the draft block is not fed; its window then starts anew.
     static const uint32_t big = std::getenv("RX_BIG_FROM") ? uint32_t(atoi(std::getenv("RX_BIG_FROM"))) : 48, small = std::getenv("RX_SMALL_MAX") ? uint32_t(atoi(std::getenv("RX_SMALL_MAX"))) : TMAX;   // for tests: other pass sizes
-    while (n > big) { const uint32_t c = std::min(n, PMAX); toks_.resize(pos); toks_.insert(toks_.end(), t, t + c); if (mtp_ && n - c > DCAP / 2) skip_ = true; else if (skip_) { skip_ = false; dbase_ = pos; depoch_++; } pass(c, c == n); g += gpu_s; t += c; n -= c; if (n > 48) rest(true); } rest(false);
-    while (n) { const uint32_t c = batch(std::min(n, small)); eval(t, c, c == n); g += gpu_s; t += c; n -= c; if (!n && c > 1) { static_cast<uint32_t*>(ids_.map)[0] = argmax()[c - 1]; auto* l = static_cast<float*>(logits_.map); std::memcpy(l, l + uint64_t(c - 1) * vocab, uint64_t(vocab) * 4); } }
+    while (n > big) { const uint32_t c = std::min(n, PMAX); toks_.resize(pos); toks_.insert(toks_.end(), t, t + c); if (mtp_ && n - c > DCAP / 2) skip_ = true; else if (skip_) { skip_ = false; dbase_ = pos; depoch_++; } pass(c, scores && c == n, true, scores && c == n); g += gpu_s; t += c; n -= c; if (n > 48) rest(true); } rest(false);
+    while (n) { const uint32_t c = batch(std::min(n, small)); toks_.resize(pos);
+        toks_.insert(toks_.end(), t, t + c);
+        pass(c, scores && c == n, true, scores && c == n);
+        g += gpu_s; t += c; n -= c; if (scores && !n && c > 1) { static_cast<uint32_t*>(ids_.map)[0] = argmax()[c - 1]; auto* l = static_cast<float*>(logits_.map); std::memcpy(l, l + uint64_t(c - 1) * vocab, uint64_t(vocab) * 4); } }
+    for (const auto& im : img_) if (pos == im.at + im.n) { skip_ = false; dbase_ = pos; depoch_++; }   // the draft block saw nothing of the picture: its window starts anew
     gpu_s = g; cpu_s = now() - t0 - g;
 }
 uint32_t Qwen4::speculate(int32_t next, uint32_t nd, std::vector<int32_t>& out, const Pick& pick) {
     if (!mtp_ || !nsub_) throw std::runtime_error("model has no draft block"); if (!nd || nd + 1 != batch(nd + 1) || pos + nd + 1 > ctx) throw std::runtime_error("speculate: bad draft length or context full");
     const double t0 = now(); const uint32_t m = fresh_, D = TOK + 8; auto* id = static_cast<uint32_t*>(ids_.map); put_token(TOK + m, next); put_token(D, next);
     // drafts: first the certain tokens with their real hidden states, then a chain on the block's own output; one recorded submit
-    if (skip_) { skip_ = false; dbase_ = pos; depoch_++; fresh_ = 0; } draft_room(nd + 1); at_ = pos - dbase_; const uint64_t key = 1ull << 63 | uint64_t(blocks(1, L_[nl_].cap)) << 24 | uint64_t(last_) << 12 | m << 4 | nd; uint32_t sl = 0; const auto at = [&](uint32_t p) { if (++sl > 14) throw std::runtime_error("too many draft steps"); draft_slot(sl, p); return sl; };
+    looked_ = false; if (skip_) { skip_ = false; dbase_ = pos - m; depoch_++; fresh_ = 0; } draft_room(nd + 1); at_ = pos - dbase_; const uint64_t key = 1ull << 63 | uint64_t(blocks(1, L_[nl_].cap)) << 24 | uint64_t(last_) << 12 | m << 4 | nd; uint32_t sl = 0; const auto at = [&](uint32_t p) { if (++sl > 14) throw std::runtime_error("too many draft steps"); draft_slot(sl, p); return sl; };
     auto old = rec_.find(key); const bool rec = old == rec_.end() || profile; if (rec) { if (profile) d_.begin(); else d_.begin_static(); d_.stamp(); }
     for (uint32_t done = 0; done <= m;) { const uint32_t c = batch(m + 1 - done), s = at(pos - m + done); if (rec) draft_block(TOK + done, c, hh_, last_ - m + done, s, pos - m + done, done + c > m ? D + 1 : ~0u); done += c; }
     for (uint32_t i = 1; i < nd; i++) { const uint32_t s = at(pos + i); if (rec) draft_block(D + i, 1, h2_, 0, s, pos + i, D + 1 + i); }
@@ -321,15 +423,25 @@ uint32_t Qwen4::speculate(int32_t next, uint32_t nd, std::vector<int32_t>& out, 
     for (uint32_t i = 0; i < acc; i++) put_token(TOK + i, int32_t(dr[i]));
     pos = P0 + acc + 1; toks_.resize(pos); keep_ = last_ = acc + 1; fresh_ = acc; gpu_s += g; cpu_s = now() - t0 - gpu_s; return acc;
 }
-void Qwen4::warmup(uint32_t nd) { std::vector<int32_t> x(8, 0); for (uint32_t k : {1u, 2u, 3u, 4u, 6u, 8u}) eval(x.data(), k, k == 1); x.assign(200, 0); reset(); prefill(x.data(), 200); if (mtp_ && nd) { std::vector<int32_t> o; for (int i = 0; i < 4; i++) speculate(0, nd, o); } reset(); ex_.reset(); }
+void Qwen4::warmup(uint32_t nd) {
+    // A long dummy prefill would stream the entire disk tier just to warm
+    // kernels. Prime the decode path and defer large kernels to real prompts.
+    if (ex_.on_disk() && !mtp_) {
+        const int32_t token = 0;
+        eval(&token, 1, true);
+        reset();
+        ex_.reset();
+        return;
+    }
+    std::vector<int32_t> x(8, 0); for (uint32_t k : {1u, 2u, 3u, 4u, 6u, 8u}) eval(x.data(), k, k == 1); x.assign(200, 0); reset(); prefill(x.data(), 200); if (mtp_ && nd) { std::vector<int32_t> o; for (int i = 0; i < 4; i++) speculate(0, nd, o); } reset(); ex_.reset(); }
 static const uint32_t ROWS = 16;    // rows of the position rings that a snapshot keeps
 void Qwen4::save(uint32_t s) {
     if (keep_) throw std::runtime_error("save: uncommitted tokens"); Snap& n = snap_[s]; uint64_t size = 0; for (auto& l : L_) size += l.attn ? ROWS * 512 : l.st_c.size + l.st_s.size; size += uint64_t(ROWS) * W * 4 + W * 4;
     if (!n.b.h) n.b = d_.alloc(size, Mem::Device); d_.begin(); uint64_t o = 0; const auto ring = [&](const Buffer& b, uint64_t rb, uint32_t at) { for (uint32_t i = 1; i <= ROWS; i++) { if (at >= i) d_.copy(b, n.b, rb, (at - i) % RING * rb, o); o += rb; } };
-    for (auto& l : L_) if (l.attn) ring(l.ring, 512, &l == &L_[nl_ - 1] + 1 ? pos - dbase_ : pos); else { d_.copy(l.st_c, n.b, l.st_c.size, 0, o); o += l.st_c.size; d_.copy(l.st_s, n.b, l.st_s.size, 0, o); o += l.st_s.size; } ring(pring_, W * 4, pos); if (mtp_) d_.copy(hh_, n.b, W * 4, uint64_t(last_) * W * 4, o); d_.submit(); n.pos = pos; n.toks = toks_; n.dbase = dbase_; n.epoch = depoch_; n.skip = skip_;
+    for (auto& l : L_) if (l.attn) ring(l.ring, 512, &l == &L_[nl_ - 1] + 1 ? pos - dbase_ : pos); else { d_.copy(l.st_c, n.b, l.st_c.size, 0, o); o += l.st_c.size; d_.copy(l.st_s, n.b, l.st_s.size, 0, o); o += l.st_s.size; } ring(pring_, W * 4, pos); if (mtp_) d_.copy(hh_, n.b, W * 4, uint64_t(last_) * W * 4, o); d_.submit(); n.pos = pos; n.toks = toks_; n.img = img_; n.dbase = dbase_; n.epoch = depoch_; n.skip = skip_;
 }
 void Qwen4::restore(uint32_t s) {
-    Snap& n = snap_[s]; if (!n.b.h) throw std::runtime_error("restore: empty slot"); pos = n.pos; toks_ = n.toks; keep_ = 0; skip_ = n.skip; const bool fresh = n.epoch != depoch_; dbase_ = n.dbase; d_.begin(); uint64_t o = 0; const auto ring = [&](const Buffer& b, uint64_t rb, uint32_t at) { for (uint32_t i = 1; i <= ROWS; i++) { if (at >= i) d_.copy(n.b, b, rb, o, (at - i) % RING * rb); o += rb; } };
+    Snap& n = snap_[s]; if (!n.b.h) throw std::runtime_error("restore: empty slot"); pos = n.pos; toks_ = n.toks; img_ = n.img; keep_ = 0; skip_ = n.skip; const bool fresh = n.epoch != depoch_; dbase_ = n.dbase; d_.begin(); uint64_t o = 0; const auto ring = [&](const Buffer& b, uint64_t rb, uint32_t at) { for (uint32_t i = 1; i <= ROWS; i++) { if (at >= i) d_.copy(n.b, b, rb, o, (at - i) % RING * rb); o += rb; } };
     for (auto& l : L_) if (l.attn) ring(l.ring, 512, &l == &L_[nl_ - 1] + 1 ? pos - dbase_ : pos); else { d_.copy(n.b, l.st_c, l.st_c.size, o, 0); o += l.st_c.size; d_.copy(n.b, l.st_s, l.st_s.size, o, 0); o += l.st_s.size; } ring(pring_, W * 4, pos); if (mtp_) d_.copy(n.b, hh_, W * 4, o, 0); d_.submit(); last_ = fresh_ = 0; if (fresh) { dbase_ = pos; depoch_++; }   // the window has moved since: the draft block starts with an empty one
 }
 // State file: header, tokens, then the parts in the order of state_io, then a checksum. Only the used part of each cache is written.
@@ -338,21 +450,82 @@ void Qwen4::state_io(const std::function<void(const Buffer&, uint64_t, uint64_t)
     for (auto& l : L_) if (l.attn) { const uint32_t n = &l == &L_[nl_ - 1] + 1 ? pos - dbase_ : pos; for (Buffer* b : {&l.kc, &l.vc}) for (uint64_t h = 0; h < 2; h++) f(*b, h * l.cap * cell, n * cell); f(l.pk, 0, uint64_t(n / 4) * 256); ring(l.ring, 512, n); } else { f(l.st_c, 0, l.st_c.size); f(l.st_s, 0, l.st_s.size); }
     ring(pring_, W * 4, pos); if (mtp_) f(hh_, 0, W * 4);
 }
-struct StateHead { char magic[8]; uint32_t version, vocab, layers, pos, kvq, mtp, dbase, reserved; uint64_t weights; };
+struct StateHead { char magic[8]; uint32_t version, vocab, layers, pos, kvq, mtp, dbase, context; uint64_t id_bytes; };
 static uint64_t mix64(uint64_t h, const void* p, size_t n) { const auto* w = static_cast<const uint64_t*>(p); for (size_t i = 0; i < n / 8; i++) h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull, h ^= h >> 29; return h; }
-void Qwen4::store(const std::string& path) {
+size_t Qwen4::state_size() {
+    size_t bytes = sizeof(StateHead) + state_id_.size() + pos * 4ull + 8;
+    state_io([&](const Buffer&, uint64_t, uint64_t n) { bytes += n; });
+    return bytes;
+}
+void Qwen4::write_state(const WriteState& write) {
+    if (!img_.empty()) throw std::runtime_error("conversations with images cannot be saved yet");
     if (keep_) throw std::runtime_error("store: uncommitted tokens"); if (skip_) { skip_ = false; dbase_ = pos; depoch_++; } if (mtp_ && last_) { d_.begin(); d_.copy(hh_, hh_, W * 4, uint64_t(last_) * W * 4, 0); d_.submit(); last_ = fresh_ = 0; }
-    const std::string tmp = path + ".part"; std::ofstream f(tmp, std::ios::binary); StateHead h{{'R', 'X', 'S', 'T', 'A', 'T', 'E', '2'}, 2, vocab, nl_, pos, kvq_, mtp_, dbase_, 0, T_("output.weight").bytes}; f.write(reinterpret_cast<char*>(&h), sizeof h); f.write(reinterpret_cast<const char*>(toks_.data()), std::streamsize(pos * 4ull));
-    std::vector<char> v; uint64_t sum = 1; const uint64_t S = 16u << 20;
-    state_io([&](const Buffer& b, uint64_t off, uint64_t n) { for (uint64_t o = 0; o < n; o += S) { const uint64_t c = std::min(S, n - o); v.resize(c); d_.download(b, v.data(), c, off + o); sum = mix64(sum, v.data(), c); f.write(v.data(), std::streamsize(c)); } });
-    f.write(reinterpret_cast<char*>(&sum), 8); f.close(); if (!f) throw std::runtime_error("cannot write " + path); if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) throw std::runtime_error("cannot rename " + tmp);
+    StateHead h{{'R','X','S','T','A','T','E','3'}, 3, vocab, nl_, pos, kvq_, mtp_, dbase_, ctx, state_id_.size()};
+    write(reinterpret_cast<const char*>(&h), sizeof h);
+    write(state_id_.data(), state_id_.size());
+    write(reinterpret_cast<const char*>(toks_.data()), pos * 4ull);
+    uint64_t sum = mix64(1, &h, sizeof h);
+    for (auto token : toks_) sum = sum * 31 + uint32_t(token);
+    std::vector<char> v;
+    state_io([&](const Buffer& b, uint64_t off, uint64_t n) {
+        for (uint64_t o = 0; o < n; o += 16u << 20) {
+            v.resize(std::min<uint64_t>(16u << 20, n - o));
+            d_.download(b, v.data(), v.size(), off + o);
+            sum = mix64(sum, v.data(), v.size());
+            write(v.data(), v.size());
+        }
+    });
+    write(reinterpret_cast<const char*>(&sum), sizeof sum);
+}
+void Qwen4::read_state(const ReadState& read) {
+    StateHead h{};
+    read(reinterpret_cast<char*>(&h), sizeof h);
+    if (std::memcmp(h.magic, "RXSTATE3", 8) || h.version != 3) throw std::runtime_error("old or invalid state format");
+    if (h.context != ctx) throw std::runtime_error("context length differs");
+    if (h.kvq != uint32_t(kvq_)) throw std::runtime_error("cache bits differ");
+    std::string id(state_id_.size(), 0);
+    if (h.id_bytes != id.size()) throw std::runtime_error("model file differs");
+    read(id.data(), id.size());
+    if (id != state_id_ || h.vocab != vocab || h.layers != nl_ || h.mtp != uint32_t(mtp_))
+        throw std::runtime_error("model file or MTP configuration differs");
+    if (h.pos > ctx || h.dbase > h.pos || (mtp_ && h.pos - h.dbase > DCAP))
+        throw std::runtime_error("invalid cache positions");
+    reset();
+    pos = h.pos; dbase_ = h.dbase; last_ = fresh_ = 0;
+    toks_.resize(pos);
+    read(reinterpret_cast<char*>(toks_.data()), pos * 4ull);
+    uint64_t sum = mix64(1, &h, sizeof h), want = 0;
+    for (auto token : toks_) {
+        if (uint32_t(token) >= vocab) throw std::runtime_error("invalid state token");
+        sum = sum * 31 + uint32_t(token);
+    }
+    std::vector<char> v;
+    state_io([&](const Buffer& b, uint64_t off, uint64_t n) {
+        for (uint64_t o = 0; o < n; o += 16u << 20) {
+            v.resize(std::min<uint64_t>(16u << 20, n - o));
+            read(v.data(), v.size());
+            sum = mix64(sum, v.data(), v.size());
+            d_.upload(b, v.data(), v.size(), off + o);
+        }
+    });
+    read(reinterpret_cast<char*>(&want), sizeof want);
+    if (sum != want) throw std::runtime_error("state checksum mismatch");
+}
+void Qwen4::store(const std::string& path) {
+    const auto tmp = path + ".part";
+    std::ofstream f(tmp, std::ios::binary);
+    write_state([&](const char* p, size_t n) {
+        if (!f.write(p, std::streamsize(n))) throw std::runtime_error("cannot write " + tmp);
+    });
+    f.close();
+    if (!f || !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        throw std::runtime_error("cannot publish " + path);
 }
 void Qwen4::load(const std::string& path) {
-    std::ifstream f(path, std::ios::binary); StateHead h{}; f.read(reinterpret_cast<char*>(&h), sizeof h); if (!f || std::memcmp(h.magic, "RXSTATE2", 8)) throw std::runtime_error(path + " is not a state file");
-    if (h.vocab != vocab || h.layers != nl_ || h.kvq != uint32_t(kvq_) || h.mtp != uint32_t(mtp_) || h.weights != T_("output.weight").bytes) throw std::runtime_error("state file belongs to another model or cache format"); if (h.pos >= ctx) throw std::runtime_error("state file has more tokens than the context");
-    reset(); pos = h.pos; dbase_ = h.dbase; toks_.resize(pos); f.read(reinterpret_cast<char*>(toks_.data()), std::streamsize(pos * 4ull)); std::vector<char> v; uint64_t sum = 1, want = 0; const uint64_t S = 16u << 20;
-    state_io([&](const Buffer& b, uint64_t off, uint64_t n) { for (uint64_t o = 0; o < n; o += S) { const uint64_t c = std::min(S, n - o); v.resize(c); f.read(v.data(), std::streamsize(c)); sum = mix64(sum, v.data(), c); d_.upload(b, v.data(), c, off + o); } });
-    f.read(reinterpret_cast<char*>(&want), 8); if (!f || sum != want) { reset(); throw std::runtime_error("state file is damaged"); }
+    std::ifstream f(path, std::ios::binary);
+    read_state([&](char* p, size_t n) {
+        if (!f.read(p, std::streamsize(n))) throw std::runtime_error("missing or truncated state file");
+    });
 }
 std::string Qwen4::usage() const { return ex_.usage(); }
 }

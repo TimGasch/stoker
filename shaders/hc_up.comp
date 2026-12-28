@@ -8,7 +8,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_basic : require
-layout(local_size_x = 64) in;
+layout(local_size_x = 64, local_size_y = 4) in;
 layout(binding = 0, std430) readonly buffer WB { uvec4 w[]; };
 layout(binding = 1, std430) readonly buffer L { float lo[]; };      // [T][stride]
 layout(binding = 2, std430) readonly buffer N { float xn[]; };      // [T][4][2048]
@@ -25,44 +25,53 @@ const uint LINES = 11u * 64u;
 #else
 const uint LINES = 9u * 64u;
 #endif
+// Each wave computes one stream. Reduce in stream order to preserve rounding.
+shared float streams[4][64];
 shared vec4 act[64]; shared float res[64];
 vec4 bytes(uint v) { return vec4(v & 0xffu, (v >> 8) & 0xffu, (v >> 16) & 0xffu, v >> 24); }
 vec4 sbytes(uint v) { const ivec4 i = ivec4(int(v) << 24, int(v) << 16, int(v) << 8, int(v)) >> 24; return vec4(i); }
 void main() {
-    const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationIndex;
-    { const uint o = t * p.stride + l * 4; const vec4 a = 0.25 * vec4(lo[o], lo[o + 1], lo[o + 2], lo[o + 3]); act[l] = a / (1.0 + exp(-a)); }
+    const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationID.x, s = gl_LocalInvocationID.y;
+    if (s == 0) { const uint o = t * p.stride + l * 4; const vec4 a = 0.25 * vec4(lo[o], lo[o + 1], lo[o + 2], lo[o + 3]); act[l] = a / (1.0 + exp(-a)); }
     barrier();
-    vec4 sum = vec4(0); uvec4 h[4]; vec2 d[4];
-    [[unroll]] for (uint s = 0; s < 4; s++) { h[s] = w[(s * 32 + g) * LINES + l]; 
+    float sum = 0.0; uvec4 h; vec2 d;
+    { h = w[(s * 32 + g) * LINES + l];
 #ifdef Q6
-        d[s] = vec2(unpackHalf2x16(w[(s * 32 + g) * LINES + 832u + (l >> 2)][l & 3u]).x * 0.25);   // codes are used times 4
+        d = vec2(unpackHalf2x16(w[(s * 32 + g) * LINES + 832u + (l >> 2)][l & 3u]).x * 0.25);   // codes are used times 4
 #else
-        d[s] = unpackHalf2x16(h[s].x);
+        d = unpackHalf2x16(h.x);
 #endif
     }
     [[dont_unroll]] for (uint j = 0; j < 8; j++) {
         vec4 a[8]; float total = 0.0; [[unroll]] for (uint i = 0; i < 8; i++) { a[i] = act[j * 8 + i]; total += dot(a[i], vec4(1)); }
-        [[unroll]] for (uint s = 0; s < 4; s++) {
+        {
 #ifdef Q6
             const uint o = (s * 32 + g) * LINES + l, ln = o + 64u + (j >> 1) * 192u; const uvec4 L = w[ln + (j & 1u) * 64u], H = w[ln + 128u]; const uvec2 b = (j & 1u) == 0 ? H.xy : H.zw;
             const uvec4 q0 = (uvec4(L.x << 2, L.x >> 2, L.y << 2, L.y >> 2) & 0x3c3c3c3cu) | (uvec4(b.x << 6, b.x << 4, b.x << 2, b.x) & 0xc0c0c0c0u);
             const uvec4 q1 = (uvec4(L.z << 2, L.z >> 2, L.w << 2, L.w >> 2) & 0x3c3c3c3cu) | (uvec4(b.y << 6, b.y << 4, b.y << 2, b.y) & 0xc0c0c0c0u);
-            const int sw = int(h[s][j >> 1] >> (16u * (j & 1u))); float v0 = 0.0, v1 = 0.0;
+            const int sw = int(h[j >> 1] >> (16u * (j & 1u))); float v0 = 0.0, v1 = 0.0;
             [[unroll]] for (uint k = 0; k < 4; k++) { v0 += dot(sbytes(q0[k]), a[k]); v1 += dot(sbytes(q1[k]), a[4 + k]); }
-            sum[s] += (float(bitfieldExtract(sw, 0, 8)) * v0 + float(bitfieldExtract(sw, 8, 8)) * v1) * d[s].x;
+            sum += (float(bitfieldExtract(sw, 0, 8)) * v0 + float(bitfieldExtract(sw, 8, 8)) * v1) * d.x;
 #else
-            const uint o = (s * 32 + g) * LINES + l; const vec2 sm = vec2(scmn(h[s], j)) * d[s]; const uvec4 q = w[o + 64u + j * 64u]; uvec4 lw = q & 0x0f0f0f0fu, up = (q >> 4) & 0x0f0f0f0fu;
+            const uint o = (s * 32 + g) * LINES + l; const vec2 sm = vec2(scmn(h, j)) * d; const uvec4 q = w[o + 64u + j * 64u]; uvec4 lw = q & 0x0f0f0f0fu, up = (q >> 4) & 0x0f0f0f0fu;
 #ifdef Q5
             const uint H = w[o + 576u + (j >> 2) * 64u][j & 3u];
             lw |= uvec4(H << 4, H << 2, H, H >> 2) & 0x10101010u; up |= uvec4(H << 3, H << 1, H >> 1, H >> 3) & 0x10101010u;
 #endif
             float v = 0.0; [[unroll]] for (uint k = 0; k < 4; k++) v += dot(bytes(lw[k]), a[2 * k]) + dot(bytes(up[k]), a[2 * k + 1]);
-            sum[s] += sm.x * v - sm.y * total;
+            sum += sm.x * v - sm.y * total;
 #endif
         }
     }
-    float r = 0.0; [[unroll]] for (uint s = 0; s < 4; s++) r += xn[(t * 4 + s) * 2048 + g * 64 + l] / (1.0 + exp(-sum[s]));
-    r *= 0.25; res[l] = r; f[t * 2048 + g * 64 + l] = r;
+    streams[s][l] = sum;
     barrier();
-    if (l < 2) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[l * 32 + i]; put_block(t * 64 + g * 2 + l, v); }
+    if (s == 0) {
+        float r = 0.0;
+        [[unroll]] for (uint i = 0; i < 4; i++) r += xn[(t * 4 + i) * 2048 + g * 64 + l] / (1.0 + exp(-streams[i][l]));
+        r *= 0.25;
+        res[l] = r;
+        f[t * 2048 + g * 64 + l] = r;
+    }
+    barrier();
+    if (s == 0 && l < 2) { float v[32]; [[unroll]] for (uint i = 0; i < 32; i++) v[i] = res[l * 32 + i]; put_block(t * 64 + g * 2 + l, v); }
 }
