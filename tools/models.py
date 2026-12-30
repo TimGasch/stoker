@@ -7,7 +7,7 @@
   stoker run NAME [--verbose]       chat in the terminal; with "question": one answer
   stoker serve NAME [--port 8080]
   stoker run NAME --file PATH "question"     repeat --file for multiple attachments
-  stoker run|serve NAME --mmproj FILE|auto   images: in Stoker for Qwen 4 35B, else through llama.cpp
+  stoker run|serve NAME --mmproj FILE|auto   images: in Stoker for Qwen 4 and dense Qwen 3.5, else through llama.cpp
   stoker vision NAME [--mmproj FILE | --source OWNER/REPO]  set up image input
   stoker ctx NAME [64k]             which context lengths fit / remember another one for this model
   stoker ssd NAME | free NAME       copy to the SSD / remove that copy again (the original stays)
@@ -19,7 +19,7 @@ Options: --name N  --ctx N (also 64k or 1m)  --yes (no questions)  --no-test  --
 A model family the engine does not know is offered with llama.cpp instead (needs STOKER_LLAMA_SERVER or LM Studio).
 What the engine supports is written down in tools/families.json.
 """
-import argparse, collections, ctypes, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, collections, ctypes, functools, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 import logo
 
@@ -243,6 +243,26 @@ def family(arch, num):
     return fam
 
 
+@functools.lru_cache(maxsize=1)
+def gpu_budgets():
+    # One Vulkan snapshot per launcher invocation, shared by all quant/context candidates.
+    probe = (ROOT / FAM["exe"]).with_name("rxprobe.exe")
+    try:
+        raw = subprocess.check_output([str(probe), "budget"], stderr=subprocess.DEVNULL, timeout=10)
+        values = json.loads(raw)
+        keys = ("default", "dense", "qwen4exp", "inkling2_loop")
+        if isinstance(values, dict) and all(type(values.get(k)) is int and values[k] >= 0 for k in keys):
+            return values
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    print("Vulkan budget unavailable. Using the 16 GiB reference estimate.", file=sys.stderr)
+    return {}
+
+def vram_bytes(model):
+    budgets = gpu_budgets()
+    key = model["arch"] if model["moe"] else "dense"
+    return budgets.get(key, budgets.get("default", FAM["machine"]["vram_gb"] * 1e9))
+
 def look(kv, ts, shards, ctx=None):
     """What the engine needs for this file and why it cannot run it (list of reasons, empty if it can)."""
     arch = kv.get("general.architecture", "?")
@@ -280,7 +300,7 @@ def look(kv, ts, shards, ctx=None):
     att = len([x for x in rec if not x]) if isinstance(rec, list) else r["layers"]//every+(every > 1)
     if isinstance(heads, list):
         heads = max(heads)
-    vram, pin = FAM["machine"]["vram_gb"]*1e9, FAM["machine"]["pinned_gb"]*1e9
+    vram, pin = vram_bytes(r), FAM["machine"]["pinned_gb"]*1e9
     full = ctx or min(fam["ctx"], r["train_ctx"] or fam["ctx"])
     first = fam.get("kv_bits", 16)
     plans = [(full, first)]+([(full, 4)] if fam.get("kv4") and first == 16 else [])
@@ -320,7 +340,7 @@ def choose(repo, files, want=None, path=None, ctx=None, best=False, say=print):
     first = look(kv, ts, len(v[order[0]]), ctx)
     if len(order) == 1 or first["arch"] not in FAM["families"]:
         return order[0], v[order[0]], first, kv, size
-    cap = (FAM["machine"]["vram_gb"]+FAM["machine"]["pinned_gb"]*first["moe"])*1e9+first["part"]["lookup"]*1.3
+    cap = vram_bytes(first)+FAM["machine"]["pinned_gb"]*first["moe"]*1e9+first["part"]["lookup"]*1.3
     last = (order[0], v[order[0]], first, kv, size)
     if not best and not want:
         weights = sum(size_of(x, 24) for n, x, t in ts if not (n == "token_embd.weight" and first["part"]["lookup"] or re.search(r"\bple\b|engram|per_layer_token_embd", n)))
@@ -512,6 +532,8 @@ def command(e, how, a, prompt=None):
         c += ["--expert-usage", str(ROOT/e["usage"])]
     if e.get("mmproj"):
         c += ["--mmproj", e["mmproj"]]
+    if how == "serve" and getattr(a, "session_vram_mb", 0):
+        c += ["--session-vram-mb", str(a.session_vram_mb)]
     return c+(["--port", str(a.port)] if how == "serve" else [prompt])
 
 
@@ -614,7 +636,7 @@ def add(a):
     if not x["ok"]:
         if not llama_server():
             raise Stop("no llama-server found as a replacement (set STOKER_LLAMA_SERVER)")
-        cap = (FAM["machine"]["vram_gb"]+(FAM["machine"]["pinned_gb"] if x["moe"] else 0))*1e9
+        cap = vram_bytes(x)+FAM["machine"]["pinned_gb"]*x["moe"]*1e9
         if not a.quant and len(size) > 1:
             fit = [k for k in size if size[k] <= cap-1.5e9]
             if not fit:
@@ -723,15 +745,17 @@ def configure_vision(a):
 
 
 def native_vision(e, projector):
-    """Stoker reads images itself with Qwen 4 (not Flash Next) and a qwen3vl_merger projector without deepstack."""
-    if e.get("engine") != "stoker" or e.get("arch") != "qwen4exp":
+    """Stoker reads images itself with Qwen 4 (35B and Flash Next) and the dense Qwen 3.5 family (not Qwen 3.5 MoE),
+    given a qwen3vl_merger projector without deepstack whose output is as wide as the model."""
+    if e.get("engine") != "stoker" or e.get("arch") not in ("qwen4exp", "qwen35"):
         return False
+    width = (e.get("embedding_length") or 2048) if e["arch"] == "qwen4exp" else e.get("embedding_length")
     reader = Local(projector)
     try:
         meta, _ = header(reader)
     finally:
         reader.f.close()
-    return (meta.get("clip.projector_type") == "qwen3vl_merger" and meta.get("clip.vision.projection_dim") == 2048
+    return (bool(width) and meta.get("clip.projector_type") == "qwen3vl_merger" and meta.get("clip.vision.projection_dim") == width
             and not any(meta.get("clip.vision.is_deepstack_layers") or ()))
 
 
@@ -756,11 +780,13 @@ def start(a):
     e = entry(a.what)
     if a.file and not a.mmproj:
         import attachments
-        if any(Path(f).suffix.lower() in attachments.IMAGES for f in a.file):
+        if any(Path(f).suffix.lower() in (attachments.IMAGES.keys() | attachments.VIDEOS) for f in a.file):
             a.mmproj = "auto"
     if a.mmproj:
         e = vision_entry(e, a.mmproj, a)
         print(f"Vision {'in Stoker' if e['engine'] == 'stoker' else 'via llama.cpp'}: {e['mmproj']}", file=sys.stderr)
+    if getattr(a, "session_vram_mb", 0) and (e["engine"] != "stoker" or e["arch"] != "qwen4exp"):
+        raise Stop("GPU sessions require native qwen4exp")
     if (b := booked()) and not a.force:
         raise Stop(f"the GPU is in use ({b}). Wait, or add --force")
     if a.ctx:
@@ -798,6 +824,8 @@ def talk(e, a):
     try:
         for path in a.file:
             pending.append(attachments.read_file(path))
+            if pending[-1]["type"] == "video" and e["engine"] != "stoker":
+                raise ValueError("video requires native Qwen4 vision in Stoker")
             attachments.check(pending, e.get("mmproj"))
     except (ValueError, OSError) as exc:
         raise Stop(str(exc)) from exc
@@ -933,6 +961,7 @@ def main():
     p.add_argument("--file", action="append", default=[])
     p.add_argument("--lookup", action="store_true", help="verify draft text from matching token sequences (greedy dense Qwen3.5 or Flash Next without MTP, or Qwen4)")
     p.add_argument("--mmproj")
+    p.add_argument("--session-vram-mb", type=int, default=0, help="Qwen4 server: total MiB for GPU session checkpoints")
     p.add_argument("--source")
     for x in ("--yes", "--no-test", "--force", "--best", "--verbose", "--nothink", "--hidethinking"):
         p.add_argument(x, action="store_true")
@@ -941,6 +970,8 @@ def main():
         print(f"stoker {logo.VERSION}")
         return
     a = p.parse_intermixed_args()                 # run NAME --verbose "question" works in any order
+    if a.session_vram_mb and (a.do != "serve" or not 0 <= a.session_vram_mb <= 1536 or a.session_vram_mb % 2):
+        p.error("--session-vram-mb requires serve and an even size from 0 to 1536 MiB")
     if a.file and a.do != "run":
         p.error("--file requires run")
     if a.mmproj and a.do not in ("add", "run", "serve", "vision"):

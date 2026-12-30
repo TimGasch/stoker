@@ -35,7 +35,7 @@ Inkling::Inkling(Device& d, const ModelOpts& o) : d_(d), ops_(d), f_(o.path), ex
     em_ = d_.alloc(V, Mem::DeviceMapped); ctl_ = d_.alloc((16 + T) * 4 + 256, Mem::DeviceMapped); logits_ = d_.alloc(uint64_t(TMAX) * vocab * 4, Mem::HostRead); ids_ = d_.alloc(256, Mem::HostRead);
     long_ = std::make_unique<LongAttn>(d_, ops_, "ink", NH, HD, PMAX, ctx); d_.begin(); for (auto& r : R_) for (Buffer* b : {&r.kc, &r.vc}) d_.fill(*b, 0); d_.submit();
     Experts::Spec E; E.per = EX; E.used = 8; for (auto& l : L_) E.size.push_back((l.gub + tile_format(l.dn)->bytes * 64 * 5 * 36 + 255) / 256 * 256); if (!o.usage.empty()) { std::ifstream u(o.usage); double x; while (u >> x) E.use.push_back(x); }
-    const double total = std::getenv("RX_VRAM_TOTAL") ? std::min(12.2, atof(std::getenv("RX_VRAM_TOTAL"))) * 1e9 : 11.2e9;/* the driver adds about 1.3 GB for this model: many small buffers, recorded passes */ E.room = std::min(double(d_.vram_budget()) - 1.6e9, total - double(d_.allocated())); if (o.vram_gb > 0) E.room = std::min(E.room, o.vram_gb * 1e9);
+    E.room = d_.expert_room(11.2, o.vram_gb);
     E.pack = [&](uint32_t i, uint32_t e, uint32_t* dst) {
         const Layer& l = L_[i]; const std::string p = "blk." + std::to_string(i) + ".ffn_"; const Tensor &g = f_.get(p + "gate_up_exps.weight"), &q = f_.get(p + "down_exps.weight"); const uint64_t tg = tile_format(l.gu)->bytes * 64 * 9 / 4, td = tile_format(l.dn)->bytes * 64 * 5 / 4;
         for (uint32_t t = 0; t < 36; t++) { tile_pack_wide(l.gu, g.data + uint64_t(e) * N * row_bytes(l.gu, N), t * 64, 64, N, dst + tg * t); tile_pack_wide(l.dn, q.data + uint64_t(e) * N * row_bytes(l.dn, FF), t * 64, 64, FF, dst + l.gub / 4 + td * t); }

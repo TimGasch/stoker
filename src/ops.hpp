@@ -21,6 +21,7 @@ public:
     void mul_at(const Mat& m, Bind xb, Bind xs, Bind y, uint32_t T, uint32_t rows = 0);   // the same with offsets, T <= 8
     const Kernel& get(const std::string& name, const KernelOpts& o);                   // cached by name, constants and wave size
     uint64_t read = 0;                                                                // weight bytes of the recorded work (profiler)
+    bool alone = false;                                                               // several columns must give what each gives alone (joint decoding)
     Device& d;
     const Buffer* book(uint32_t type, bool expert = false);                           // code book of a format; nullptr if its kernels take no extra binding. The first call uploads: ask for the formats of experts while loading
 private:

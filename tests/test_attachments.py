@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 import struct
+import shutil
+import subprocess
 import unittest
 from unittest.mock import patch, Mock
 import zipfile
@@ -151,6 +153,26 @@ class AttachmentTests(unittest.TestCase):
                 source.convert("RGB").save(path)
                 part = attachments.read_file(path)
                 self.assertTrue(part["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
+    def test_video(self):
+        clip = self.root / "sample clip.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=10:d=2",
+                        "-c:v", "mpeg4", str(clip)], check=True)
+        video = attachments.read_file(clip)
+        with self.assertRaises(ValueError):
+            attachments.check([video], False)
+        attachments.check([video], True)
+        parts = attachments.content("what changed?", [video])
+        self.assertEqual([p["type"] for p in parts], ["text", "video_pair"] * 2 + ["text"])
+        self.assertEqual([p["text"] for p in parts[::2]], ["<0.50 seconds>", "<1.50 seconds>", "what changed?"])
+        for pair in parts[1::2]:
+            a, b = pair["frames"]
+            self.assertNotEqual(a, b)
+            self.assertTrue(a.startswith("data:image/jpeg;base64,"))
+        clip.write_bytes(b"bad video")
+        with self.assertRaisesRegex(ValueError, "decode video"):
+            attachments.read_file(clip)
 
     def test_docx(self):
         path = self.root / "sample.docx"

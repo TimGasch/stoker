@@ -22,10 +22,23 @@ public:
     ~Experts();
     void load(const Spec& s);
     void reset();                                                // forgets the counts, keeps the placement
+    int settle_rounds = 80;                                      // at most so many rounds of moving experts after a long pass
     void before(uint32_t tokens, bool small);                    // call before every pass, with the counters of the last one read back
     std::vector<Device::CopyOp> cold(uint32_t layer);            // copies that prefill needs before this layer; reads experts from the disk first. Call in the order of the layers
     bool on_disk() const { return ndisk_ > 0; }
     void need(uint32_t layer, const uint32_t* ids, size_t n);    // small passes with a third level: called when the router of a layer has run, brings missing experts into system RAM
+    // before() accounts for a pass at the start of the next one. Include the
+    // pending pass without mutating placement or charging it to the next client.
+    void counts(uint64_t& total, uint64_t& hot) const {
+        total = uses; hot = hits;
+        if (!last_ || last_ > 8 || !usec.map) return;
+        const auto* u = static_cast<const uint32_t*>(usec.map);
+        for (size_t i = 0; i < place_.size(); ++i) {
+            const uint32_t n = u[i] - seen_[i];
+            total += n;
+            if (place_[i].dev || place_[i].dup >= 0) hot += n;
+        }
+    }
     std::string usage() const;
     Buffer table, table2, use, usec;                             // addresses for small passes and for prefill, counters on the GPU and their copy
     uint64_t vram_bytes = 0, host_bytes = 0, uses = 0, hits = 0, moves = 0; uint32_t in_vram = 0;

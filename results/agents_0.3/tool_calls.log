@@ -1,0 +1,8 @@
+temperature 0, four together against one at a time: identical 4 of 4
+  agent1: tool_calls, calls ['read'], text "I'll read the file for you."
+  agent2: tool_calls, calls ['read'], text "I'll read the file for you."
+  agent3: tool_calls, calls ['read'], text "I'll read the file for you."
+  agent4: tool_calls, calls ['read'], text "I'll read the file for you."
+temperature 1.0: called read 19 of 32 times
+temperature 0.6: called read 25 of 32 times
+temperature 0.3: called read 31 of 32 times

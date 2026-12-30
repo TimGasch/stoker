@@ -14,6 +14,8 @@
 #include <fstream>
 #include <stdexcept>
 namespace rx {
+// Sylvester-ordered Walsh-Hadamard transform of 1024 values, unscaled (the same butterflies as shaders/prism.comp).
+static void walsh(float* v) { for (uint32_t h = 1; h < 1024; h *= 2) for (uint32_t i = 0; i < 1024; i += 2 * h) for (uint32_t j = i; j < i + h; j++) { const float a = v[j], b = v[j + h]; v[j] = a + b; v[j + h] = a - b; } }
 static uint32_t sh_pad(uint32_t share, uint32_t T) { const uint32_t u = share % 4 ? 64 : 32; return (T + u - 1) / u * u; }   // attn_mm.comp works on 128 rows = tokens * heads that share a key
 Model::Mat Model::mat(const std::string& n) {
     const Tensor& t = src_->get(n); Mat m; m.cols = uint32_t(t.ne[0]); m.rows = uint32_t(t.ne[1]); m.type = t.type;
@@ -56,6 +58,7 @@ Model::Model(Device& d, const std::string& path, uint32_t c, const std::string& 
     n_ = u("embedding_length"); nff_ = u("feed_forward_length"); heads_ = u("attention.head_count"); kvh_ = u("attention.head_count_kv");
     rot_ = u("rope.dimension_count"); nv_ = u("ssm.time_step_rank"); nk_ = u("ssm.group_count"); const uint32_t every = u("full_attention_interval", 4);
     eps_ = float(f_.num(a + ".attention.layer_norm_rms_epsilon", 1e-6)); base_ = float(f_.num(a + ".rope.freq_base", 1e7));
+    if (auto i = f_.kv.find(a + ".rope.dimension_sections"); i != f_.kv.end() && i->second.nums.size() >= 3) { h_end_ = 3 * uint32_t(i->second.nums[1]); w_end_ = 3 * uint32_t(i->second.nums[2]); }
     if (u("attention.key_length") != 256 || u("ssm.state_size") != 128 || u("ssm.conv_kernel") != 4 || n_ > 8192 || rot_ > 64 || (heads_ != 4 * kvh_ && heads_ != 6 * kvh_ && heads_ != 8 * kvh_) || (nv_ != nk_ && nv_ % nk_)) throw std::runtime_error("unsupported head geometry");
     if (moe_ && (n_ != 2048 || u("expert_count") != 256 || u("expert_used_count") != 8 || u("expert_feed_forward_length") != 512 || u("expert_shared_feed_forward_length", 512) != 512)) throw std::runtime_error("unsupported expert geometry"); if (moe_) nff_ = 512;
     emb_ = &f_.get("token_embd.weight"); vocab = uint32_t(emb_->ne[1]);
@@ -105,6 +108,7 @@ Model::Model(Device& d, const std::string& path, uint32_t c, const std::string& 
         signs.reserve(values.size());
         for (double v : values) signs.push_back(float(v));
         for (float v : signs) if (v != 1 && v != -1) fail();
+        esign_.assign(signs.begin() + ptrdiff_t(sign_offsets_.at(n_)), signs.begin() + ptrdiff_t(sign_offsets_.at(n_) + n_));
         signs_ = d_.alloc(signs.size()*4, Mem::Device);
         d_.upload(signs_, signs.data(), signs.size()*4);
         if (f_.num(key+"gdn_v_grouped", 0)) groups = nk_;
@@ -151,7 +155,7 @@ Model::Model(Device& d, const std::string& path, uint32_t c, const std::string& 
     if (moe_) {
         const uint64_t T = PMAX, I = T * 8; const struct { Buffer* b; uint64_t n; } B[] = {{&f0_, T * n_ * 4}, {&rl_, T * 257 * 4}, {&id_, I * 4}, {&wt_, T * 36}, {&ye_, I * 4096}, {&xe_, I * 1024}, {&xes_, TMAX * 8 * 128}, {&yd_, I * n_ * 4}, {&slist_, I * 4}, {&unit_, (I / 16 + 257) * 16}, {&args_, 256}}; for (auto& b : B) *b.b = d_.alloc(b.n, Mem::Device);
         Experts::Spec E; E.per = 256; E.used = 8; for (auto& l : L_) E.size.push_back((l.gu_bytes + tile_format(l.dn_type)->bytes * 64 * 2 * (n_ / 64) + 255) / 256 * 256); if (more && !more->usage.empty()) { std::ifstream q(more->usage); double x; while (q >> x) E.use.push_back(x); }
-        const double total = std::getenv("RX_VRAM_TOTAL") ? std::min(12.2, atof(std::getenv("RX_VRAM_TOTAL"))) * 1e9 : 11.8e9; E.room = std::min(double(d_.vram_budget()) - 1.6e9, total - double(d_.allocated())); if (more && more->vram_gb > 0) E.room = std::min(E.room, more->vram_gb * 1e9);
+        E.room = d_.expert_room(11.8, more ? more->vram_gb : 0);
         E.pack = [&](uint32_t il, uint32_t e, uint32_t* dst) {                       // gate rows, up rows, down
             const Layer& l = L_[il]; const std::string p = "blk." + std::to_string(il) + ".ffn_"; const Tensor* t[3] = {&f_.get(p + "gate_exps.weight"), &f_.get(p + "up_exps.weight"), &f_.get(p + "down_exps.weight")};
             for (int k = 0; k < 3; k++) { const uint64_t K = k < 2 ? n_ : 512, R = k < 2 ? 512 : n_, tb = tile_format(t[k]->type)->bytes * 64 * (K / 256) / 4; for (uint64_t i = 0; i < R / 64; i++) tile_pack(t[k]->type, t[k]->data + uint64_t(e) * R * row_bytes(t[k]->type, K), i * 64, 64, K, dst + (k < 2 ? l.gu_bytes / 8 * uint64_t(k) : l.gu_bytes / 4) + i * tb); }
@@ -200,14 +204,14 @@ void Model::save(uint32_t s) {
     if (keep_) throw std::runtime_error("save: uncommitted tokens"); Snap& n = snap_[s]; uint64_t size = uint64_t(n_) * 4; for (auto& l : L_) if (!l.attn) size += l.st_c.size + l.st_s.size;
     if (!n.b.h) n.b = d_.alloc(size, Mem::Device);
     d_.begin(); uint64_t o = 0; for (auto& l : L_) if (!l.attn) { d_.copy(l.st_c, n.b, l.st_c.size, 0, o); o += l.st_c.size; d_.copy(l.st_s, n.b, l.st_s.size, 0, o); o += l.st_s.size; }
-    d_.copy(hb_, n.b, uint64_t(n_) * 4, uint64_t(last_) * n_ * 4, o); d_.submit(); n.pos = pos;
+    d_.copy(hb_, n.b, uint64_t(n_) * 4, uint64_t(last_) * n_ * 4, o); d_.submit(); n.pos = pos; n.img = img_;
 }
 void Model::restore(uint32_t s) {
     Snap& n = snap_[s]; if (!n.b.h) throw std::runtime_error("restore: empty slot");
     d_.begin(); uint64_t o = 0; for (auto& l : L_) if (!l.attn) { d_.copy(n.b, l.st_c, l.st_c.size, o, 0); o += l.st_c.size; d_.copy(n.b, l.st_s, l.st_s.size, o, 0); o += l.st_s.size; }
-    d_.copy(n.b, hb_, uint64_t(n_) * 4, o, 0); d_.submit(); pos = n.pos; keep_ = last_ = fresh_ = 0;
+    d_.copy(n.b, hb_, uint64_t(n_) * 4, o, 0); d_.submit(); pos = n.pos; img_ = n.img; keep_ = last_ = fresh_ = 0;
 }
-void Model::reset() { pos = keep_ = last_ = fresh_ = 0; d_.begin(); for (auto& l : L_) if (!l.attn) { d_.fill(l.st_c, 0); d_.fill(l.st_s, 0); } d_.fill(hb_, 0); d_.submit(); }
+void Model::reset() { pos = keep_ = last_ = fresh_ = 0; img_.clear(); d_.begin(); for (auto& l : L_) if (!l.attn) { d_.fill(l.st_c, 0); d_.fill(l.st_s, 0); } d_.fill(hb_, 0); d_.submit(); }
 const Buffer* Model::book(uint32_t type) {
     uint32_t n = 0; const uint16_t* g = code_book(type, n); if (tile_format(type)->tag[0] != 'c') return nullptr;
     auto i = book_.find(type); if (i == book_.end()) { i = book_.emplace(type, d_.alloc(g ? n * 2 : 256, Mem::Device)).first; if (g) d_.upload(i->second, g, n * 2); } return &i->second;
@@ -322,14 +326,45 @@ void Model::put_token(uint32_t slot, int32_t t) {
     static_cast<uint32_t*>(ids_.map)[slot] = uint32_t(t);
     if (uint32_t(t) >= nsub_) { std::vector<float> e(n_); dequant_row(emb_->type, emb_->data + uint64_t(t) * row_bytes(emb_->type, n_), e.data(), n_); std::memcpy(static_cast<float*>(ecpu_.map) + uint64_t(slot) * n_, e.data(), n_ * 4); }
 }
+// M-RoPE: a picture of gw x gh tokens takes gw * gh cells but advances the text position by max(gw, gh) only.
+void Model::add_image(const ImageSpan& s) {
+    const uint32_t n = s.gw * s.gh;
+    if (!supports_images() || !n || !s.data || s.data->size() != size_t(n) * n_) throw std::runtime_error("the image projector does not belong to this model");
+    if (s.at < pos || (!img_.empty() && s.at < img_.back().at + img_.back().n) || s.at + n > ctx) throw std::runtime_error("image out of place or context full");
+    const uint32_t d0 = img_.empty() ? 0 : img_.back().delta1;
+    img_.push_back({s.at, n, s.gw, s.at + d0, d0, d0 + std::max(s.gw, s.gh) - n, s.data});
+}
+// The shader knows the latest picture that starts before the end of the pass and the shifts in front of and behind it.
+void Model::rope_words(uint32_t end) {
+    const Img* g = nullptr; for (const auto& i : img_) if (i.at < end) g = &i;
+    const uint32_t w[8] = {g ? g->at : 0, g ? g->n : 0, g ? g->gw : 1, g ? g->p0 : 0, g ? g->delta0 : 0, g ? g->delta1 : 0, h_end_, w_end_};
+    std::memcpy(static_cast<uint32_t*>(ctl_.map) + 3, w, sizeof w);
+}
+// Inside a picture the row of the vision encoder takes the place of the embedding. It goes the way of the rows expanded on the CPU:
+// an id behind the table on the GPU makes embed.comp read ecpu_. embed() undoes the Prism transform of every row, so it is applied first.
+void Model::put_input(uint32_t slot, uint32_t at, int32_t t) {
+    for (const auto& im : img_) if (at >= im.at && at < im.at + im.n) {
+        static_cast<uint32_t*>(ids_.map)[slot] = vocab;
+        const float* x = im.data->data() + size_t(at - im.at) * n_;
+        std::vector<float> e(x, x + n_);
+        if (!esign_.empty()) {
+            for (uint32_t i = 0; i < n_; i++) e[i] *= esign_[i];
+            for (uint32_t b = 0; b < n_; b += 1024) walsh(e.data() + b);
+            for (float& v : e) v *= 1.f / 32.f;
+        }
+        std::memcpy(static_cast<float*>(ecpu_.map) + uint64_t(slot) * n_, e.data(), n_ * 4);
+        return;
+    }
+    put_token(slot, t);
+}
 void Model::run(uint32_t a) {
     if (moe_) d_.copy(ex_.use, ex_.usec, ex_.use.size); const uint32_t b = d_.stamp(); double w; if (async_) { d_.compute_part(nl_, true); w = d_.parts_wait(); async_ = false; } else w = d_.submit(); cpu_s = w;
     if (profile) { uint32_t l = a; for (auto& k : marks_) { auto& e = prof[k.name]; e.first += d_.between(l, k.stamp); e.second += k.bytes; l = k.stamp; } marks_.clear(); }
     gpu_s = d_.between(a, b); cur_ = 1 - cur_;
 }
 void Model::big(const int32_t* tok, uint32_t T, bool want) {
-    for (uint32_t i = 0; i < T; i++) put_token(PRE + i, tok[i]);
-    static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = 0;
+    for (uint32_t i = 0; i < T; i++) put_input(PRE + i, pos + i, tok[i]);
+    static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = 0; rope_words(pos + T);
     async_ = moe_ && !profile && !std::getenv("RX_NO_ASYNC"); if (moe_) ex_.before(T, false); if (async_) { d_.parts_begin(); d_.copy_part(ex_.cold(0), 0); } else d_.begin();
     const uint32_t a = d_.stamp();
     if (mtp_) { d_.copy(hb_, h2_, n_ * 4, uint64_t(last_) * n_ * 4, 0); d_.barrier(); d_.copy(h2_, hb_, n_ * 4); d_.barrier(); }
@@ -347,6 +382,10 @@ void Model::big(const int32_t* tok, uint32_t T, bool want) {
 void Model::prefill(const int32_t* tok, uint32_t n) { prefill_impl(tok, n, true); }
 void Model::prefill_impl(const int32_t* tok, uint32_t n, bool scores) {
     const double t0 = now(); double g = 0; if (!n || pos + n > ctx) throw std::runtime_error("prefill: empty prompt or context full");
+    // Text and pictures take their positions differently: cut at every border.
+    for (const auto& im : img_) for (const uint32_t border : {im.at, im.at + im.n}) if (border > pos && border - pos < n) {
+        const uint32_t c = border - pos; prefill_impl(tok, c, false); g = gpu_s; prefill_impl(tok + c, n - c, scores); gpu_s += g; cpu_s = now() - t0 - gpu_s; return;
+    }
     if (keep_ && n > TMAX) { eval(tok, 1); g += gpu_s; tok++; n--; }              // commits pending tokens
     while (n > 16) { const uint32_t c = std::min(n, PMAX); big(tok, c, scores && c == n); g += gpu_s; tok += c; n -= c; if (n > 16) rest(true); } rest(false);
     while (n) { const uint32_t c = batch(n); eval_impl(tok, c, scores && c == n, scores && c == n); g += gpu_s; tok += c; n -= c;
@@ -356,8 +395,8 @@ void Model::prefill_impl(const int32_t* tok, uint32_t n, bool scores) {
 void Model::eval(const int32_t* tok, uint32_t T, bool want) { eval_impl(tok, T, want, true); }
 void Model::eval_impl(const int32_t* tok, uint32_t T, bool want, bool scores) {
     const double t0 = now(); if (T == 0 || T != batch(T) || pos + T > ctx) throw std::runtime_error("eval: bad batch or context full");
-    for (uint32_t i = 0; i < T; i++) put_token(i, tok[i]);
-    static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = keep_;
+    for (uint32_t i = 0; i < T; i++) put_input(i, pos + i, tok[i]);
+    static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = keep_; rope_words(pos + T);
     if (moe_) ex_.before(T, true);
     // Token IDs, position and expert addresses are read from mapped buffers on each submit.
     // The draft head also encodes a source offset, so cache only its steady-state row.
@@ -387,7 +426,7 @@ void Model::verify_lookup(const int32_t* tokens, uint32_t count, std::vector<int
     const double t0 = now();
     for (uint32_t i = 0; i < count; ++i) put_token(i, tokens[i]);
     auto* ctl = static_cast<uint32_t*>(ctl_.map);
-    ctl[0] = pos; ctl[1] = keep_;
+    ctl[0] = pos; ctl[1] = keep_; rope_words(pos + count);
     const uint32_t end = pos + count;
     auto& rec = lookup_[end < 1024 ? 0 : end < 4096 ? 1 : 2][cur_][count == 2 ? 0 : count == 4 ? 1 : 2];
     const bool cache = !profile && !d_.dry;
@@ -423,7 +462,7 @@ uint32_t Model::speculate(int32_t next, uint32_t nd, std::vector<int32_t>& out, 
     if (nd == 0 || nd + 1 != batch(nd + 1) || pos + nd + 1 > ctx) throw std::runtime_error("speculate: bad draft length or context full");
     // ids_: slots 0..drafted_ hold the tokens whose hidden states are new to the draft head, ending with next; drafts follow from slot 8
     const uint32_t m = fresh_; put_token(m, next); auto* id = static_cast<uint32_t*>(ids_.map);
-    static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = keep_;
+    static_cast<uint32_t*>(ctl_.map)[0] = pos; static_cast<uint32_t*>(ctl_.map)[1] = keep_; rope_words(pos + nd + 1);
     put_token(8, next);
     // The positions themselves are dynamic. Record only passes for which the
     // catch-up, draft and target attention all use the same slice count.

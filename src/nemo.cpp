@@ -45,7 +45,7 @@ Nemo::Nemo(Device& d, const ModelOpts& o) : d_(d), ops_(d), f_(o.path), ex_(d) {
         {&y3_, T * LAT * 4}, {&xl_, T * LAT * 2}, {&xls_, T * LAT / 4}, {&ye_, TMAX * USED * uint64_t(FF) * 4}, {&xe_, I * FF * 2}, {&xes_, TMAX * USED * FF / 4}, {&yd_, I * LAT * 4}, {&qn_, T * 4096 * 4}, {&q5_, T * 512 * 4}, {&qh_, T * 1024}, {&hw_, T * 64}, {&sc_, std::max<uint64_t>(64u << 20, 8ull * (ctx + 1) * 4)}, {&hist_, 128 * 8192 * 4}, {&zz_, T * 8}, {&list_, T * BUDGET * 4}, {&map_, 256ull * (ctx / 32 + 2) * 4}, {&slist_, I * 4}, {&unit_, (I / 16 + EX + 1) * 16}, {&args_, 256}, {&lg_, uint64_t(TMAX) * vocab * 4}, {&am_, TMAX * 1024}};
     for (auto& b : B) *b.b = dev(b.n); em_ = d_.alloc(T * N * 4, Mem::DeviceMapped); ctl_ = d_.alloc(256, Mem::DeviceMapped); std::memset(ctl_.map, 0, 256); logits_ = d_.alloc(uint64_t(TMAX) * vocab * 4, Mem::HostRead); ids_ = d_.alloc(256, Mem::HostRead);
     if (!o.usage.empty()) { std::ifstream u(o.usage); double x; while (u >> x) E.use.push_back(x); }
-    static const double total = std::getenv("RX_VRAM_TOTAL") ? std::min(12.2, atof(std::getenv("RX_VRAM_TOTAL"))) * 1e9 : 11.8e9; E.room = std::min(double(d_.vram_budget()) - 1.6e9, total - double(d_.allocated())); if (o.vram_gb > 0) E.room = std::min(E.room, o.vram_gb * 1e9);
+    E.room = d_.expert_room(11.8, o.vram_gb);
     // Bring both contiguous tensor slices into the file cache before the six
     // packing tasks would otherwise interleave random faults on a hard disk.
     E.prefetch = [&](uint32_t m, uint32_t first, uint32_t count) {

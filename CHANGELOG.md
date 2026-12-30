@@ -2,6 +2,32 @@
 
 All figures were measured on a Radeon RX 7800 XT (16 GB) with 32 GB of RAM under Windows. Conditions and raw notes are in [docs/JOURNAL.md](docs/JOURNAL.md).
 
+## v0.3 alpha (in development)
+
+### New
+- **Joint decoding** (experimental, Qwen4 35B): `build\stoker.exe serve ... --batch 4` lets up to four conversations write together. A follow-up turn goes on from the conversation's state. Without a `session` name the server finds a conversation again by its history.
+- **OpenCode configuration** (`tools/opencode-stoker.json`): tool calls work with joint decoding; in three rounds of four agents all 12 runs read their file (temperature 0.3, thinking off). Other tools are not tested.
+- **GPU session pool** (`--session-vram-mb`): when requests run one at a time, the states of waiting conversations can stay on the GPU.
+- **Images inside the engine** now also for the dense Qwen3.5 family and Flash Next.
+- **Video input** (experimental, Qwen4 35B): local clips through `--file` and `/attach`, sampled frames only, no audio.
+- **VRAM budget from the card:** model selection, context estimates and expert placement use the Vulkan memory heap of the selected GPU. Only the RX 7800 XT has been tested.
+
+### Four agents on one server
+Four conversations of 22,000 to 30,000 tokens (mean 24,800), Qwen4 35B IQ3_XXS, about 250 tokens of new text and 256 output tokens per agent and turn, four timed rounds (`bench/agent_turns.py`, 30 December 2026). Per turn, the joint server reads about 300 tokens and the one-at-a-time server about 490, because it reads the last answer again. The wait is the time to the first token.
+
+| Serving | Total tokens/s | Mean wait | Longest wait |
+| --- | ---: | ---: | ---: |
+| One request at a time (1 draft, GPU session pool) | 87 | 4.99 s | 9.72 s |
+| `--batch 4`, all four send at once | 137 | 0.92 s | 1.50 s |
+| `--batch 4`, sent 0.6 s apart | 129 | 0.39 s | 0.58 s |
+
+With `--batch 4` each agent reads its answer at about 40 tokens/s, against about 106 when the requests take turns.
+
+### Limits
+- Joint decoding has no drafts: a single conversation reads its answer at about 73 tokens/s instead of 106. It has no saved sessions.
+- A new prompt is read while the other conversations pause.
+- Single user, about the same speed as 0.2: Qwen4 UD-IQ4_XS 126.0 -> 125.3 tokens/s, GSQ-RCO IQ3_XXS 144.9 -> 144.1, Inkling 2 Mini 68.0 -> 68.3.
+
 ## v0.2 alpha
 
 ### New

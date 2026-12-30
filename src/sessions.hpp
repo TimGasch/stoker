@@ -39,6 +39,7 @@ class Sessions {
     }
     void park() {
         if (active.empty() || !s.checkpoint() || !s.model.state_storable()) return;   // with pictures: read again next time
+        if (s.model.park_gpu(active)) return;
         const size_t bytes = s.model.state_size();
         if (bytes > limit) {
             std::filesystem::create_directories(dir);
@@ -59,6 +60,10 @@ class Sessions {
     std::string resume(const std::string& name, bool manual) {
         s.clear();
         try {
+            if (!manual && s.model.resume_gpu(name)) {
+                s.adopt();
+                return {};
+            }
             auto it = std::find_if(ram.begin(), ram.end(), [&](const Entry& e) { return e.name == name; });
             if (!manual && it != ram.end()) {
                 auto data = std::move(it->data);

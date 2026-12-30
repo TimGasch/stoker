@@ -629,3 +629,21 @@ Stoker's speeds measured again with the current build: prompts, request settings
 Not measured again: Qwen3.5 9B (file no longer on this PC) and Qwen3.8 27B (only an incomplete download is there). Why NemoChonk is slower than before was not looked into.
 
 Flash Next UD-IQ1_S, 32 768 context, no drafts: question set 20 of 20, API tests passed, five of five hidden facts in a 9 979-token prompt. The question set on other models, one run each: Qwen3.5 2B 14 of 20, 4B 18 of 20, Ternary Bonsai 27B 17 of 20.
+
+## Four agents on one Qwen4 server, 30 December 2026
+
+`serve --batch 4` (experimental): up to four conversations share each decoding pass. RX 7800 XT, GSQ IQ3_XXS, `-c 34816 --kv-bits 4`, temperature 0. `bench/agent_turns.py`: conversations of 22 000 to 30 000 tokens built from the repository's sources, per turn about 250 new tokens and 256 output tokens, four timed rounds, one run each. Data: `results/agents_0.3/`.
+
+| Serving | Total t/s | Mean wait | Longest wait |
+|---|---:|---:|---:|
+| four, one request at a time (1 draft, 1536 MiB GPU session pool) | 86.7 | 4.99 s | 9.72 s |
+| four, `--batch 4`, sent together | 137.3 | 0.92 s | 1.50 s |
+| four, `--batch 4`, sent 0.6 s apart | 128.9 | 0.39 s | 0.58 s |
+
+One conversation alone reads its answer at 106 t/s on the normal server and at 73 t/s on the batch server, which has no drafts. `tests/test_batch_sessions.py` passes: a follow-up without a session name takes 0.14 to 0.21 s.
+
+Tool calls: four recorded OpenCode requests gave the same results together and one at a time at temperature 0. With eight seeds each the read tool was called 19 of 32 times at temperature 1.0, 25 at 0.6 and 31 at 0.3. OpenCode sends a temperature for this model only as configured in `tools/opencode-stoker.json`. With that file, four agents at once, three rounds: 12 of 12 read their file.
+
+## README speed table with 0.3, 30 December 2026
+
+Script, prompts and settings of the 28 December check (Qwen4 with `--expert-usage results/qwen4/usage_calib.txt`), three rounds. Data: `results/readme_check_0.3/`. UD-IQ4_XS 125.3 t/s (0.2: 126.0), GSQ IQ3_XXS 144.1 (144.9), Inkling 2 Mini 68.3 (68.0). A first run without the usage file and with one server for all rounds gave 98.6 for UD-IQ4_XS: always pass the usage file when comparing. NemoChonk was not measured: too little free RAM.

@@ -1,5 +1,5 @@
 {
- "machine": {"vram_gb": 12.1, "pinned_gb": 16.2, "note": "GB = 1e9 bytes. What the engine may allocate on a 16 GB card that also draws the desktop, and what Windows lets the GPU use of 32 GB RAM."},
+ "machine": {"vram_gb": 12.1, "pinned_gb": 16.2, "note": "GB = 1e9 bytes. VRAM fallback for a 16 GiB card when rxprobe is unavailable. Pinned RAM estimate for 32 GB system RAM."},
  "exe": "build/stoker.exe",
  "types": ["F32", "F16", "BF16", "Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q3_K", "Q2_K", "IQ4_XS", "IQ4_NL", "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S", "NVFP4", "Q1_0", "Q2_0"],
  "families": {

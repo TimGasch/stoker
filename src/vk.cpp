@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "vk.hpp"
+#include "vram.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -369,15 +370,27 @@ std::vector<CoopType> Device::coop_types() const {
     return out;
 }
 
+uint32_t Device::device_heap() const {
+    // Match Mem::Device. A separate BAR heap cannot fund these allocations.
+    const auto type = mem_type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD);
+    return mp_.memoryTypes[type].heapIndex;
+}
+
+double Device::expert_room(double reference_gb, double expert_limit_gb) const {
+    const VkDeviceSize capacity = dry ? 16ull << 30 : mp_.memoryHeaps[device_heap()].size;
+    const char* setting = std::getenv("RX_VRAM_TOTAL");
+    return expert_budget(double(capacity), double(vram_budget()), double(allocated()),
+                         reference_gb, setting ? std::atof(setting) : 0, expert_limit_gb);
+}
+
 VkDeviceSize Device::vram_budget() const {
     if (dry) return 15'000'000'000ull;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT b{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 m{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b};
     vkGetPhysicalDeviceMemoryProperties2(phys_, &m);
-    VkDeviceSize best = 0;
-    for (uint32_t i = 0; i < m.memoryProperties.memoryHeapCount; i++)
-        if (m.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) best = std::max(best, b.heapBudget[i] > b.heapUsage[i] ? b.heapBudget[i] - b.heapUsage[i] : 0);
-    return best;
+    const auto i = device_heap();
+    return b.heapBudget[i] > b.heapUsage[i] ? b.heapBudget[i] - b.heapUsage[i] : 0;
 }
 
 } // namespace rx

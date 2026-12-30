@@ -80,7 +80,7 @@ Qwen4::Qwen4(Device& d, const ModelOpts& o) : d_(d), ops_(d), ex_(d) {
         {&sc_, std::max<uint64_t>(64u << 20, 8ull * (ctx / 4 + 1) * 4)}, {&hist_, 512 * 8192}, {&st_, T * 8}, {&list_, T * 512 * 4}, {&key_, T * W * 4}, {&val_, T * N * 4}, {&lg_, uint64_t(TMAX) * vocab * 4}, {&am_, TMAX * 512}, {&pq_, T * XQ * 4}, {&pc_, T * W * 4}, {&qh_, T * 1024}, {&slist_, T * USED * 4}, {&unit_, (T * USED / 16 + EX) * 16}, {&args_, 256}, {&map_, 256ull * (ctx / 128 + 2) * 4}};
     for (auto& b : B) *b.b = dev(b.n);
     em_ = d_.alloc(T * N * 4, Mem::DeviceMapped); pe_ = d_.alloc(T * N * 4, Mem::DeviceMapped); ctl_ = d_.alloc(16 * 256, Mem::DeviceMapped); std::memset(ctl_.map, 0, ctl_.size); for (uint32_t i = 0; i < 16; i++) write_rope(static_cast<char*>(ctl_.map) + i * 256, base_, 64); logits_ = d_.alloc(uint64_t(TMAX) * vocab * 4, Mem::HostRead); ids_ = d_.alloc((PTOK + PMAX) * 4, Mem::HostRead);
-    idh_ = d_.alloc(uint64_t(nl_) * TMAX * USED * 4, Mem::HostRead); load_expert_scales(); load_experts(o); reset(); stats.load_s = now() - t0;
+    idh_ = d_.alloc(uint64_t(nl_) * TMAX * USED * 4, Mem::HostRead); load_expert_scales(); if (o.seqs > 1) alloc_seqs(o.seqs); load_experts(o); reset(); stats.load_s = now() - t0;
 }
 // Experts in NVFP4 (converted Basalt files) carry one scale per expert and matrix: [4, experts] = gate, up, down, 0 for every layer.
 void Qwen4::load_expert_scales() {
@@ -109,11 +109,12 @@ void Qwen4::load_experts(const ModelOpts& o) {
         L_[i].gu_type = g.type; L_[i].up_type = u.type; L_[i].dn_type = dn.type; for (uint32_t t : {g.type, u.type, dn.type}) ops_.book(t, true); g_bytes_[i] = a->bytes * FF * (N / 256); gu_bytes_[i] = g_bytes_[i] + c->bytes * FF * (N / 256); E.size.push_back((gu_bytes_[i] + b->bytes * N * (FP / 256) + 255) / 256 * 256);
     }
     if (!o.usage.empty()) { std::ifstream f(o.usage); double x; while (f >> x) E.use.push_back(x); if (E.use.size() < size_t(nl_) * EX) throw std::runtime_error("expert usage file is too short"); E.use.resize(size_t(ne) * EX, std::accumulate(E.use.begin(), E.use.end(), 0.0) / double(E.use.size())); }
-    // The driver's budget ignores what the desktop uses (about 3 GB here): the process stays below a fixed total, 11.6e9 bytes unless RX_VRAM_TOTAL
-    // (in 1e9 bytes) says otherwise. Up to 12.2 leaves 1.5 GiB of the card free beside a desktop of 2.9 GiB.
-    // Windows pins at most half of the system RAM for the GPU; experts beyond that cannot be loaded.
-    static const double total = std::getenv("RX_VRAM_TOTAL") ? std::min(12.2, atof(std::getenv("RX_VRAM_TOTAL"))) * 1e9 : 11.6e9;
-    E.room = std::min(double(d_.vram_budget()) - 1.6e9, total - double(d_.allocated())); if (o.vram_gb > 0) E.room = std::min(E.room, o.vram_gb * 1e9);
+    if (o.session_vram && o.session_vram <= d_.expert_room(11.6, 0) && !d_.dry) {
+        session_pool_ = d_.alloc(o.session_vram, Mem::Device);
+        std::fprintf(stderr, "GPU session pool, %llu MiB\n",
+                     (unsigned long long)(session_pool_.size >> 20));
+    }
+    E.room = d_.expert_room(11.6, o.vram_gb);
     E.pack = [&](uint32_t il, uint32_t e, uint32_t* dst) {                       // gate rows, up rows, down
         const std::string p = "blk." + std::to_string(il) + ".ffn_"; const Tensor &g = T_(p + "gate_exps.weight"), &u = T_(p + "up_exps.weight"), &dn = T_(p + "down_exps.weight"); const uint8_t* s[3] = {g.data + g.bytes / EX * e, u.data + u.bytes / EX * e, dn.data + dn.bytes / EX * e}; for (int k = 0; k < 3; k++) pack_piece(il, k, s[k], dst);
     };
@@ -159,11 +160,12 @@ Mat Qwen4::load_up8(const Tensor& t, uint64_t& bytes) {
     Mat m; m.rows = W; m.cols = LR; m.type = t.type; m.b = d_.alloc(up8_bytes(W, LR), Mem::Device); bytes += m.b.size; if (d_.dry) return m; std::vector<uint8_t> v(up8_bytes(W, LR)); up8_pack(t.data, W, LR, v.data()); d_.upload(m.b, v.data(), v.size()); return m;
 }
 Qwen4::~Qwen4() {
+    free_seqs();
     if (std::getenv("RX_STATS") && n_pass_) std::fprintf(stderr, "pieces: %llu passes of %.0f pieces, per pass %.3f ms on the GPU incl. submitting and waiting, %.3f ms for experts from the disk\n", (unsigned long long)n_pass_, double(n_piece_) / double(n_pass_), t_piece_ / double(n_pass_) * 1e3, t_need_ / double(n_pass_) * 1e3);
     for (auto& r : rec_) d_.free(r.second); for (auto& r : prec_) d_.free(r.second); d_.free(idh_); d_.free(esc_);
     const auto fm = [&](Mat& m) { d_.free(m.b); }; const auto fx = [&](Mix& m) { fm(m.di); fm(m.up); d_.free(m.gamma); d_.free(m.inj); };
     for (auto& l : L_) { fx(l.a); fx(l.f); for (Mat* m : {&l.qkvz, &l.z, &l.ba, &l.out, &l.q, &l.k, &l.v, &l.sg, &l.su, &l.sd}) fm(*m); for (Buffer* b : {&l.conv, &l.dt, &l.sa, &l.ng, &l.al, &l.be, &l.st_c, &l.st_s, &l.nq, &l.nk, &l.kc, &l.vc, &l.ik, &l.iq, &l.ink, &l.inq, &l.ring, &l.pk, &l.router}) d_.free(*b); for (int j = 0; j < 2; j++) for (Buffer* b : {&l.xq[j], &l.co[j], &l.ab[j]}) d_.free(*b); }
-    fx(head_mix_); fm(head_); for (auto& s : snap_) d_.free(s.b);
+    d_.free(session_pool_); fx(head_mix_); fm(head_); for (auto& s : snap_) d_.free(s.b);
     for (Buffer* b : {&pkey_, &pval_, &pnk_, &pnq_, &pnc_, &pconv_, &pring_, &res_, &y_, &inj_, &inr_, &z_, &xn_, &g_, &cf_, &xw_, &xws_, &xl_, &xls_, &xm_, &xms_, &xo_, &xos_, &y1_, &y2_, &y3_, &y4_, &y5_, &ye_, &xe_, &xes_, &yd_, &rl_, &id_, &wt_, &qn_, &qi_, &sc_, &hist_, &st_, &list_, &em_, &pe_, &key_, &val_, &ctl_, &lg_, &logits_, &ids_, &am_, &pq_, &pc_, &qh_, &slist_, &unit_, &args_, &map_, &enorm_, &hnorm_, &etab_, &hh_, &h2_, &me_, &ecpu_}) d_.free(*b); fm(eh_); fx(mtp_head_);
 }
 void Qwen4::step(const char* n) { d_.barrier(); if (profile) { marks_.push_back({n, ops_.read, d_.stamp()}); ops_.read = 0; } }
@@ -247,14 +249,14 @@ void Qwen4::moe(Layer& l, uint32_t il, uint32_t T) {
     d_.dispatch(ops_.get(fk("moe_sum"), {4, 0, {}, 0}), {{&yd_}, {&wt_}, {&y3_}, {&y_}}, nullptr, T); step("moe route");
 }
 // Rows of the n-gram table: hashes of the token with its one and two predecessors; an end-of-text token cuts the window.
-void Qwen4::ngram_rows(uint32_t T) {
+void Qwen4::ngram_rows(uint32_t T, uint32_t row) {
     std::vector<const uint8_t*> r(T * 16); const uint64_t rb = row_bytes(ple_->type, N / 16);
     for (uint32_t t = 0; t < T; t++) {
         const size_t at = pos + t; int64_t c[3] = {toks_[at], 0, 0}; bool cut = false; for (size_t s = 1; s < 3; s++) { const int32_t x = at >= s ? toks_[at - s] : -1; cut = cut || x < 0 || x == ple_eos_; c[s] = cut ? ple_eos_ : x; }
         uint64_t m = uint64_t(c[0]) * mult_[0]; for (uint32_t n = 2; n <= 3; n++) { m ^= uint64_t(c[n - 1]) * mult_[n - 1]; for (uint32_t g = 0; g < 8; g++) { const uint32_t h = (n - 2) * 8 + g; r[t * 16 + h] = ple_->data + (m % hsize_[h] + hoff_[h]) * rb; } }
     }
     std::vector<WIN32_MEMORY_RANGE_ENTRY> e; for (auto p : r) e.push_back({const_cast<uint8_t*>(p), rb}); PrefetchVirtualMemory(GetCurrentProcess(), e.size(), e.data(), 0);   // all disk reads at once
-    for (size_t i = 0; i < r.size(); i++) dequant_row(ple_->type, r[i], static_cast<float*>(pe_.map) + i * (N / 16), N / 16);
+    for (size_t i = 0; i < r.size(); i++) dequant_row(ple_->type, r[i], static_cast<float*>(pe_.map) + (size_t(row) * 16 + i) * (N / 16), N / 16);
     // Every row lies on another page. Windows would keep all of them in this process (up to 64 KB per token); hand them back to the file cache.
     if ((ple_rows_ += r.size()) > 100000) { VirtualUnlock(const_cast<uint8_t*>(ple_->data), SIZE_T(ple_->bytes)); ple_rows_ = 0; }
 }
@@ -278,7 +280,7 @@ void Qwen4::draft_room(uint32_t T) {
 void Qwen4::draft_slot(uint32_t slot, uint32_t p) { auto* u = static_cast<uint32_t*>(ctl_.map) + slot * 64; u[0] = p - dbase_; u[1] = 0; u[2] = dbase_; rope_words(u, ~0u); }
 void Qwen4::add_image(const ImageSpan& s) {
     const uint32_t n = s.gw * s.gh;
-    if (fn_ || !n || !s.data || s.data->size() != size_t(n) * N) throw std::runtime_error("the image projector does not belong to this model");
+    if (!n || !s.data || s.data->size() != size_t(n) * N) throw std::runtime_error("the image projector does not belong to this model");
     if (s.at < pos || (!img_.empty() && s.at < img_.back().at + img_.back().n) || s.at + n > ctx) throw std::runtime_error("image out of place or context full");
     const uint32_t d0 = img_.empty() ? 0 : img_.back().delta1;
     img_.push_back({s.at, n, s.gw, s.at + d0, d0, d0 + std::max(s.gw, s.gh) - n, s.data});
@@ -456,6 +458,61 @@ size_t Qwen4::state_size() {
     size_t bytes = sizeof(StateHead) + state_id_.size() + pos * 4ull + 8;
     state_io([&](const Buffer&, uint64_t, uint64_t n) { bytes += n; });
     return bytes;
+}
+// Keep the same live regions as a serialized checkpoint. Token IDs stay on
+// the CPU, attention buffers and recurrent state move in one GPU submission.
+void Qwen4::transfer_session(uint64_t offset, bool save) {
+    d_.begin();
+    state_io([&](const Buffer& b, uint64_t off, uint64_t n) {
+        if (!n) return;
+        if (save) d_.copy(b, session_pool_, n, off, offset);
+        else d_.copy(session_pool_, b, n, offset, off);
+        offset += n;
+    });
+    d_.submit();
+}
+bool Qwen4::park_gpu(const std::string& name) {
+    if (!session_pool_.h || keep_ || !img_.empty() || name.empty() || pos != toks_.size()) return false;
+    if (last_) return false;
+    if (skip_) { skip_ = false; dbase_ = pos; depoch_++; }
+    // First fit. Released spans coalesce implicitly, without moving live data.
+    const uint64_t bytes = (state_size() + 0xfffffull) & ~0xfffffull;   // whole MiB: a state that grew a little fits the hole it left
+    uint64_t offset = 0;
+    auto it = parked_.begin();
+    for (; it != parked_.end(); ++it) {
+        if (it->offset - offset >= bytes) break;
+        offset = it->offset + it->bytes;
+    }
+    if (bytes > session_pool_.size - offset) {   // no hole is big enough: if the free bytes together are, move the parked states together
+        uint64_t used = 0; for (const auto& p : parked_) used += p.bytes;
+        if (bytes > session_pool_.size - used) return false;
+        uint64_t end = 0, moved = 0; d_.begin();
+        for (auto& p : parked_) {   // in order of offset; a copy inside one buffer must not overlap itself, so no piece is longer than the distance
+            if (const uint64_t gap = p.offset - end) { for (uint64_t at = 0; at < p.bytes; at += gap) { d_.copy(session_pool_, session_pool_, std::min(gap, p.bytes - at), p.offset + at, end + at); d_.barrier(); } moved += p.bytes; p.offset = end; }
+            end += p.bytes;
+        }
+        d_.submit(); std::fprintf(stderr, "GPU session pool: %llu MiB moved together\n", (unsigned long long)(moved >> 20));
+        offset = end; it = parked_.end();
+    }
+    transfer_session(offset, true);
+    parked_.insert(it, Parked{name, toks_, dbase_, offset, bytes});
+    return true;
+}
+bool Qwen4::parked_gpu(const std::string& name, const std::vector<int32_t>& prompt, size_t cut) const {
+    return std::any_of(parked_.begin(), parked_.end(), [&](const Parked& p) { return p.name == name && p.tokens.size() == cut && std::equal(p.tokens.begin(), p.tokens.end(), prompt.begin()); });
+}
+bool Qwen4::resume_gpu(const std::string& name) {
+    for (auto it = parked_.begin(); it != parked_.end(); ++it) {
+        if (it->name != name) continue;
+        toks_ = std::move(it->tokens);
+        pos = uint32_t(toks_.size());
+        dbase_ = it->base;
+        const auto offset = it->offset;
+        parked_.erase(it);
+        transfer_session(offset, false);
+        return true;
+    }
+    return false;
 }
 void Qwen4::write_state(const WriteState& write) {
     if (!img_.empty()) throw std::runtime_error("conversations with images cannot be saved yet");

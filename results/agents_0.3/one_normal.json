@@ -1,0 +1,212 @@
+{
+ "model": "qwen4",
+ "out": "results/agents_0.3/one_normal.json",
+ "pool": 1536,
+ "agents": 1,
+ "history": 28000,
+ "new": 250,
+ "output": 256,
+ "rounds": 5,
+ "ctx": 34816,
+ "drafts": 1,
+ "yield_first": false,
+ "batch": null,
+ "stagger": 0.015,
+ "results": [
+  {
+   "round": 0,
+   "rows": {
+    "A": {
+     "start": 31839.1671059,
+     "end": 31858.2697901,
+     "wait_ms": 18899.000699999306,
+     "tokens": 16,
+     "prompt": 23267,
+     "cached": 0,
+     "text": "Based on the provided C++ source code, this is a high-performance, low",
+     "session_select_ms": 0.4812,
+     "small_pass_uses": 7480,
+     "small_pass_misses": 2275,
+     "ttft_ms": 18880.06,
+     "decode_tps": 73.5,
+     "steps": 9
+    }
+   },
+   "summary": {
+    "tps": 0.8,
+    "wait_ms": 18899,
+    "max_wait_ms": 18899,
+    "prompt": 23267,
+    "reread": 23267,
+    "switch_ms": 0.5,
+    "decode_tps": 73.5,
+    "yields": 0,
+    "seconds": 19.1
+   }
+  },
+  {
+   "round": 1,
+   "rows": {
+    "A": {
+     "start": 31858.2708867,
+     "end": 31861.3530533,
+     "wait_ms": 487.22990000169375,
+     "tokens": 256,
+     "prompt": 23612,
+     "cached": 23262,
+     "text": "Based on the provided C++ source code, this is a high-performance, low-level inference engine for Large Language Models (LLMs), likely written in C++ with CUDA or a similar GPU compute framework. It appears to be part of a project similar to `llama.cpp` or `vLLM`, but with custom optimizations for specific model architectures (like Gemma, Qwen, Mistral, etc.).\n\nHere is a breakdown of what the code does, organized by file and functionality:\n\n### 1. `chat.cpp`: Chat Template & Prompt Formatting\nThis file handles the conversion of a generic JSON chat request into the specific text format required by different LLM families.\n\n*   **Multi-Model Support:** It contains logic to render prompts for:\n    *   **Qwen (3.5/4/3.8):** Uses `<|im_start|>` / `<|im_end|>` tags. Handles \"thinking\" (reasoning) effort levels.\n    *   **Mistral:** Uses `[INST]`, `[THINK]`, `[TOOL_CALLS]` tags.\n    *   **Gemma 4:** Uses `<|turn>`, `<|channel>`, and specific tool calling syntax.\n",
+     "session_select_ms": 0.0007,
+     "small_pass_uses": 98360,
+     "small_pass_misses": 7800,
+     "ttft_ms": 462.2,
+     "decode_tps": 98.27,
+     "steps": 148
+    }
+   },
+   "summary": {
+    "tps": 83.1,
+    "wait_ms": 487,
+    "max_wait_ms": 487,
+    "prompt": 23612,
+    "reread": 350,
+    "switch_ms": 0.0,
+    "decode_tps": 98.3,
+    "yields": 0,
+    "seconds": 3.08
+   }
+  },
+  {
+   "round": 2,
+   "rows": {
+    "A": {
+     "start": 31861.3538476,
+     "end": 31864.3982136,
+     "wait_ms": 540.1958000002196,
+     "tokens": 256,
+     "prompt": 24134,
+     "cached": 23607,
+     "text": "## Analysis\n\nThis snippet is the MoE expert setup inside `Gemma::Gemma`. There are several issues:\n\n### 1. Truncated expression (syntax error)\nThe final line ends mid-expression:\n```cpp\nconst uint64_t tg = tile_format(l.gu)->bytes * 64 * 11 / 4, td = tile_format(l.dn)->bytes *\n```\nThis won't compile \u2014 the `td` initializer is incomplete.\n\n### 2. `E.used` is never validated against `E.per`\n`E.per = 128` and `E.used = 8` are hardcoded. If the model file declares different values, there's no check. The `Experts::load` function in `experts.cpp` does validate `u.size() != n`, but the spec itself is never cross-checked against the model's actual `expert_count` / `expert_used_count`.\n\n### 3. `E.use` size mismatch risk\n```cpp\nif (!o.usage.empty()) {\n    std::ifstream u(o.usage);\n    double x;\n    while (u >> x) E.use.push_back(x);\n}\n```\nIf the usage file",
+     "session_select_ms": 0.0009,
+     "small_pass_uses": 96440,
+     "small_pass_misses": 6524,
+     "ttft_ms": 517.64,
+     "decode_tps": 101.83,
+     "steps": 145
+    }
+   },
+   "summary": {
+    "tps": 84.1,
+    "wait_ms": 540,
+    "max_wait_ms": 540,
+    "prompt": 24134,
+    "reread": 527,
+    "switch_ms": 0.0,
+    "decode_tps": 101.8,
+    "yields": 0,
+    "seconds": 3.04
+   }
+  },
+  {
+   "round": 3,
+   "rows": {
+    "A": {
+     "start": 31864.3990922,
+     "end": 31867.2605449,
+     "wait_ms": 567.8641999984393,
+     "tokens": 256,
+     "prompt": 24673,
+     "cached": 24129,
+     "text": "## Analysis\n\nThis snippet completes the MoE expert packing lambda and loads experts. Several issues:\n\n### 1. Truncated destructor (syntax error)\n```cpp\nGemma::~Gemma() {\n    for (auto& r : rec_) d_\n```\nThe destructor is cut off mid-statement. This won't compile.\n\n### 2. `E.used` is never validated against the model file\n`E.per = 128` and `E.used = 8` are hardcoded. The constructor already checks `num(\"expert_count\") != 128 || num(\"expert_used_count\") != 8`, so this is safe *for the supported models*, but it's fragile \u2014 if the validation above is ever relaxed, these constants silently become wrong.\n\n### 3. `E.use` size mismatch risk\n```cpp\nif (!o.usage.empty()) {\n    std::ifstream u(o.usage);\n    double x;\n    while (u >> x) E.use.push_back(x);\n}\n```\nIf the usage file contains fewer or more than `nl_ * per_` entries, `Experts::load` will either use all-zeros (the `u.size() != n",
+     "session_select_ms": 0.0005,
+     "small_pass_uses": 91320,
+     "small_pass_misses": 4730,
+     "ttft_ms": 536.23,
+     "decode_tps": 111.18,
+     "steps": 137
+    }
+   },
+   "summary": {
+    "tps": 89.5,
+    "wait_ms": 568,
+    "max_wait_ms": 568,
+    "prompt": 24673,
+    "reread": 544,
+    "switch_ms": 0.0,
+    "decode_tps": 111.2,
+    "yields": 0,
+    "seconds": 2.86
+   }
+  },
+  {
+   "round": 4,
+   "rows": {
+    "A": {
+     "start": 31867.2612447,
+     "end": 31870.1982581,
+     "wait_ms": 622.5728999997955,
+     "tokens": 256,
+     "prompt": 25244,
+     "cached": 24668,
+     "text": "## Analysis\n\nThis snippet completes the `Gemma` destructor and begins the `step` method. Several issues:\n\n### 1. Truncated `step` method (syntax error)\n```cpp\nvoid Gemma::step(const char* n) { d_.barrier(); if (profile) { marks\n```\nThe method is cut off mid-statement. This won't compile.\n\n### 2. Unconditional freeing of MoE buffers\nThe destructor unconditionally frees MoE-specific buffers:\n```cpp\n&re_, &rl_, &id_, &wt_, &ye_, &xe_, &xes_, &yd_, &slist_, &unit_, &args_\n```\nThese are only allocated when `moe_` is true. If `d_.free` doesn't handle null/zero-size buffers gracefully, this is a bug for non-MoE Gemma models. The same applies to `l.pre2`, `l.post1`, `l.post2`, `l.rs`, `l.router`, `l.es` \u2014 they are only populated inside the `if (moe_)` block in the constructor.\n\n### 3. No guard on `l.v` being optional\nIn the constructor:",
+     "session_select_ms": 0.0006,
+     "small_pass_uses": 93240,
+     "small_pass_misses": 3990,
+     "ttft_ms": 576.65,
+     "decode_tps": 110.17,
+     "steps": 140
+    }
+   },
+   "summary": {
+    "tps": 87.2,
+    "wait_ms": 623,
+    "max_wait_ms": 623,
+    "prompt": 25244,
+    "reread": 576,
+    "switch_ms": 0.0,
+    "decode_tps": 110.2,
+    "yields": 0,
+    "seconds": 2.94
+   }
+  },
+  {
+   "round": 5,
+   "rows": {
+    "A": {
+     "start": 31870.1989938,
+     "end": 31873.0970727,
+     "wait_ms": 591.9753999987734,
+     "tokens": 256,
+     "prompt": 25779,
+     "cached": 25239,
+     "text": "## Analysis\n\nThis snippet contains the `Gemma::step` profiling tail, the `Gemma::k` kernel helper, and the beginning of `Gemma::norm`. Several issues:\n\n### 1. Truncated `norm` method (syntax error)\n```cpp\nd_.dispatch(k(\"gm_norm\", 9, 16, flags, 64, T > TMAX && !fixed), {{&h_}, {\n```\nThe method is cut off mid-statement. This won't compile.\n\n### 2. `Gemma::k` \u2014 suspicious hardcoded parameter vector\n```cpp\nhalf ? std::vector<uint32_t>{c0, 0, 0, 0, 0, 0, 0, 0, 0, 1} : std::vector<uint32_t>{c0}\n```\nWhen `half` is true, a 10-element vector is passed with `c0` at index 0 and `1` at index 9, with all middle elements zeroed. This looks like it's encoding some kernel-specific parameter layout (perhaps a flag or dimension), but it's entirely opaque \u2014 there's no comment explaining what index",
+     "session_select_ms": 0.0008,
+     "small_pass_uses": 91952,
+     "small_pass_misses": 4679,
+     "ttft_ms": 570.21,
+     "decode_tps": 110.57,
+     "steps": 138
+    }
+   },
+   "summary": {
+    "tps": 88.3,
+    "wait_ms": 592,
+    "max_wait_ms": 592,
+    "prompt": 25779,
+    "reread": 540,
+    "switch_ms": 0.0,
+    "decode_tps": 110.6,
+    "yields": 0,
+    "seconds": 2.9
+   }
+  }
+ ],
+ "facts": [
+  "experts: 5208 of 10496 in VRAM (6.14 GB), 6.42 GB in system RAM, scratch 0.51 GB",
+  "AMD Radeon RX 7800 XT, loaded in 12.6 s, 11.60 GB on the GPU"
+ ],
+ "total": {
+  "tps": 86.4,
+  "wait_ms": 562,
+  "max_wait_ms": 623
+ }
+}

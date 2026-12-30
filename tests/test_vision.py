@@ -80,7 +80,7 @@ def gelu(x):
     return 0.5 * x * (1 + np.tanh(math.sqrt(2 / math.pi) * x * (1 + 0.044715 * x * x)))
 
 
-def reference(mmproj, picture, max_tokens):
+def reference(mmproj, picture, max_tokens, next_frame=None):
     kv, t = read_gguf(mmproj)
     key = lambda k: kv["clip." + k]
     E, H = key("vision.embedding_length"), key("vision.attention.head_count")
@@ -97,7 +97,12 @@ def reference(mmproj, picture, max_tokens):
     pw, ph = gw * 2, gh * 2
     order = [(ty * 2 + dy, tx * 2 + dx) for ty in range(gh) for tx in range(gw) for dy in range(2) for dx in range(2)]
     patches = np.stack([a[y * patch:(y + 1) * patch, x * patch:(x + 1) * patch].transpose(2, 0, 1).ravel() for y, x in order])
-    conv = sum(t[name].reshape(E, -1) for name in ("v.patch_embd.weight", "v.patch_embd.weight.1"))
+    second = patches
+    if next_frame:
+        im2 = Image.open(next_frame).convert("RGB").resize(size, Image.BICUBIC)
+        b = (np.asarray(im2, np.float32) / 255 - mean) / std
+        second = np.stack([b[y * patch:(y + 1) * patch, x * patch:(x + 1) * patch].transpose(2, 0, 1).ravel() for y, x in order])
+    temporal = patches @ t["v.patch_embd.weight"].reshape(E, -1).T + second @ t["v.patch_embd.weight.1"].reshape(E, -1).T
     table = t["v.position_embd.weight"]
     side = math.isqrt(len(table))
     table = table.reshape(side, side, E)
@@ -111,7 +116,7 @@ def reference(mmproj, picture, max_tokens):
         y0, y1, fy = sample(y, ph)
         x0, x1, fx = sample(x, pw)
         pos[i] = (table[y0, x0] * (1 - fx) + table[y0, x1] * fx) * (1 - fy) + (table[y1, x0] * (1 - fx) + table[y1, x1] * fx) * fy
-    x = patches @ conv.T + t["v.patch_embd.bias"] + pos
+    x = temporal + t["v.patch_embd.bias"] + pos
 
     d = E // H                                                    # 72: pairs (i, i + 36), first 18 by row, the rest by column
     freq = 10000.0 ** (-np.arange(d // 4) / (d // 4))
@@ -154,6 +159,7 @@ def main():
     ap.add_argument("mmproj")
     ap.add_argument("--exe", default=str(ROOT / "build/test_vision.exe"))
     ap.add_argument("--picture")
+    ap.add_argument("--next-frame")
     ap.add_argument("--max-tokens", type=int, default=1280)
     a = ap.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
@@ -161,11 +167,11 @@ def main():
         if not a.picture:
             draw(picture)
         out = Path(tmp) / "out.bin"
-        subprocess.run([str(Path(a.exe).resolve()), a.mmproj, picture, str(out), str(a.max_tokens)], check=True)
+        subprocess.run([str(Path(a.exe).resolve()), a.mmproj, picture, str(out), str(a.max_tokens)] + ([a.next_frame] if a.next_frame else []), check=True)
         raw = out.read_bytes()
         gw, gh, dim = struct.unpack("<3I", raw[:12])
         got = np.frombuffer(raw[12:], np.float32).reshape(gw * gh, dim)
-        rw, rh, ref = reference(a.mmproj, picture, a.max_tokens)
+        rw, rh, ref = reference(a.mmproj, picture, a.max_tokens, a.next_frame)
     if (rw, rh) != (gw, gh) or ref.shape != got.shape:
         print(f"FAIL size: engine {gw} x {gh}, reference {rw} x {rh}")
         return 1

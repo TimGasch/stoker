@@ -85,6 +85,10 @@ void Ops::mul_b(const Mat& m, Bind xb, Bind xs, Bind y, uint32_t T, uint32_t row
 }
 void Ops::mul_at(const Mat& m, Bind xb, Bind xs, Bind y, uint32_t T, uint32_t rows) {
     if (!rows) rows = m.rows;
+    // The Q6_K kernels for several columns round differently from the one-column kernel, and by the last layer the logits are
+    // visibly different. With `alone` set, such a product gives each column what it would get by itself. Only formats
+    // measured as bit-identical across widths (K4, K5, K8, mixed) stay together.
+    if (alone && T > 1 && m.type != G_BF16) { const std::string tag = tile_format(m.type)->tag; if (tag != "k4" && tag != "k5" && tag != "k8" && tag != "kx") { for (uint32_t c = 0; c < T; c++) { mul_at(m, xb, xs, y, 1, rows); xb.off += uint64_t(m.cols) * 2; xs.off += uint64_t(m.cols) / 4; y.off += uint64_t(rows) * 4; } return; } }
     if (m.type == G_BF16) { read += m.b.size * T; struct { uint32_t K, rows; } p{m.cols, rows}; const uint32_t s = std::min(8u, m.cols / 256); d.dispatch(get("mv_f16x", {4, 8, {s, 64 * s}, 64}), {{&m.b}, xb, xs, y}, &p, (rows + 63) / 64, T); return; }
     const std::string tag = tile_format(m.type)->tag;
     if (T > 4 && (m.type == G_IQ4_NL || m.type == G_NVFP4)) { const uint32_t h = T / 2; mul_at(m, xb, xs, y, h, rows); xb.off += uint64_t(m.cols) * 2 * h; xs.off += uint64_t(m.cols) / 4 * h; y.off += uint64_t(rows) * 4 * h; mul_at(m, xb, xs, y, T - h, rows); return; }   // see mv_cb.comp

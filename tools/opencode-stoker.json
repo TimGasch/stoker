@@ -1,0 +1,46 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "stoker": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Stoker (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen4": {
+          "name": "Qwen4 35B on Stoker",
+          "tool_call": true,
+          "limit": {
+            "context": 34816,
+            "output": 4096
+          },
+          "temperature": true
+        }
+      }
+    }
+  },
+  "enabled_providers": [
+    "stoker"
+  ],
+  "model": "stoker/qwen4",
+  "small_model": "stoker/qwen4",
+  "agent": {
+    "title": {
+      "disable": true
+    },
+    "build": {
+      "temperature": 0.3
+    },
+    "plan": {
+      "temperature": 0.3
+    }
+  },
+  "share": "disabled",
+  "autoupdate": false,
+  "permission": {
+    "task": "deny",
+    "bash": "ask"
+  }
+}

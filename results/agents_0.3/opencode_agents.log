@@ -1,0 +1,5 @@
+OpenCode 1.18.22, tools/opencode-stoker.json (temperature 0.3), server --batch 4 --no-think, four agents at once
+round 1: 4 of 4 agents read their file, 18 s
+round 2: 4 of 4 agents read their file, 16 s
+round 3: 4 of 4 agents read their file, 16 s
+total 12 of 12

@@ -45,7 +45,7 @@ def banner(color):
 
 
 HELP = """  /set verbose | quiet        show or hide the technical data after every answer
-  /attach PATH                add a file, automatically load vision for images
+  /attach PATH                add a file, auto-load vision for images and video
   /paste                      attach the clipboard image (requires Pillow)
   /detach                     discard all pending files
   /set think | nothink        let the model think first or not
@@ -325,15 +325,19 @@ class Chat:
             try:
                 path = l[len("/attach"):].strip().strip('"')
                 part = attachments.clipboard_image() if w[0] == "/paste" else attachments.read_file(path)
-                if part["type"] == "image_url" and not self.e.get("mmproj") and self.vision:
+                if part["type"] in ("image_url", "video") and not self.e.get("mmproj") and self.vision:
                     attachments.check(self.pending + [part], True)
                     target = self.vision(self.e)
+                    if part["type"] == "video" and target["engine"] != "stoker":
+                        raise ValueError("video requires a model that reads images inside Stoker")
                     if self.log and self.used + 256 >= target["ctx"]:
                         raise ValueError("history too long for vision. Use /clear or restart with --ctx")
                     previous = self.e
                     if not self.switch(target):
                         return True
                     self.text_entry = previous | dict(vision_projector=target["mmproj"])
+                if part["type"] == "video" and self.e.get("engine") != "stoker":
+                    raise ValueError("video requires a model that reads images inside Stoker")
                 attachments.check(self.pending + [part], self.e.get("mmproj"))
                 self.pending.append(part)
                 self.put(f"{len(self.pending)} attached for the next question\n")

@@ -1,0 +1,194 @@
+{
+ "model": "qwen4",
+ "out": "results/agents_0.3/one_batch4.json",
+ "pool": 1536,
+ "agents": 1,
+ "history": 28000,
+ "new": 250,
+ "output": 256,
+ "rounds": 5,
+ "ctx": 34816,
+ "drafts": 0,
+ "yield_first": false,
+ "batch": 4,
+ "stagger": 0.015,
+ "results": [
+  {
+   "round": 0,
+   "rows": {
+    "A": {
+     "start": 31890.918938,
+     "end": 31910.071807,
+     "wait_ms": 18923.506400002225,
+     "tokens": 16,
+     "prompt": 23267,
+     "cached": 0,
+     "text": "Based on the provided C++ source code, this is a high-performance, low",
+     "ttft_ms": 18890.24,
+     "decode_tps": 65.25,
+     "steps": 16
+    }
+   },
+   "summary": {
+    "tps": 0.8,
+    "wait_ms": 18924,
+    "max_wait_ms": 18924,
+    "prompt": 23267,
+    "reread": 23267,
+    "switch_ms": 0,
+    "decode_tps": 65.2,
+    "yields": 0,
+    "seconds": 19.15
+   }
+  },
+  {
+   "round": 1,
+   "rows": {
+    "A": {
+     "start": 31910.0727954,
+     "end": 31914.068978,
+     "wait_ms": 442.90729999920586,
+     "tokens": 256,
+     "prompt": 23612,
+     "cached": 23282,
+     "text": "Based on the provided C++ source code, this is a high-performance, low-level inference engine for Large Language Models (LLMs), likely written in C++ with CUDA or a similar GPU compute framework. It appears to be part of a project similar to llama.cpp, vLLM, or a custom high-performance engine (possibly \"rx\" based on the namespace).\n\nHere is a breakdown of what the code does, organized by the files provided:\n\n### 1. `chat.cpp`: Chat Template & Prompt Formatting\nThis file handles the conversion of a generic JSON chat request into specific text formats required by different LLM families.\n\n*   **Multi-Model Support:** It contains logic to render prompts for specific model architectures:\n    *   **Qwen (3.5, 3.8, 4):** Handles \"thinking\" (reasoning) effort levels, tool calling formats, and system prompts.\n    *   **Mistral:** Handles `[INST]`, `[THINK]`, and `[TOOL_CALLS]` tags.\n    *   **Gemma (4):** Handles specific turn structures (`<|turn>`) and tool definitions.\n    *   **Inkling 2:** Handles a specific message-based",
+     "ttft_ms": 410.41,
+     "decode_tps": 71.76,
+     "steps": 256
+    }
+   },
+   "summary": {
+    "tps": 64.1,
+    "wait_ms": 443,
+    "max_wait_ms": 443,
+    "prompt": 23612,
+    "reread": 330,
+    "switch_ms": 0,
+    "decode_tps": 71.8,
+    "yields": 0,
+    "seconds": 4.0
+   }
+  },
+  {
+   "round": 2,
+   "rows": {
+    "A": {
+     "start": 31914.0696785,
+     "end": 31917.9556206,
+     "wait_ms": 370.833600001788,
+     "tokens": 256,
+     "prompt": 24135,
+     "cached": 23867,
+     "text": "Looking at this code snippet, there are several potential issues:\n\n## 1. **Incomplete Code / Truncated Expression**\nThe last line ends with `tile_format(l.dn)->bytes * ` \u2014 the expression is cut off mid-calculation. This would cause a compilation error.\n\n## 2. **Potential Division by Zero**\n```cpp\nE.size.push_back((l.gub + tile_format(l.dn)->bytes * 64 * 3 * 44 + 255) / 256 * 256);\n```\nIf `tile_format(l.dn)` returns `nullptr` (unsupported format), dereferencing `->bytes` is undefined behavior. The earlier code does check `tile_format` validity, but this lambda captures by reference and could be called later when state has changed.\n\n## 3. **Hardcoded Magic Numbers**\nThe values `128`, `8`, `64`, `3`, `44`, `256`, `11.8` are all magic numbers with no explanation. The `11.8` passed to `expert_room` is particularly suspicious \u2014 it looks like a VRAM budget multiplier but is undocumented.",
+     "ttft_ms": 351.27,
+     "decode_tps": 72.54,
+     "steps": 256
+    }
+   },
+   "summary": {
+    "tps": 65.9,
+    "wait_ms": 371,
+    "max_wait_ms": 371,
+    "prompt": 24135,
+    "reread": 268,
+    "switch_ms": 0,
+    "decode_tps": 72.5,
+    "yields": 0,
+    "seconds": 3.89
+   }
+  },
+  {
+   "round": 3,
+   "rows": {
+    "A": {
+     "start": 31917.9564797,
+     "end": 31921.8588749,
+     "wait_ms": 419.7349000023678,
+     "tokens": 256,
+     "prompt": 24674,
+     "cached": 24390,
+     "text": "Yes, there are several issues in this code:\n\n## 1. Truncated Code (Compilation Error)\nThe final line is incomplete:\n```cpp\nfor (auto& r : rec_) d_\n```\nThis cuts off mid-expression. It won't compile.\n\n## 2. Hardcoded Magic Numbers\nThe tile-packing loops use unexplained constants:\n- `22` tiles for gate_up (implying `n_ = 1408`)\n- `44` tiles for down (implying `704` output dim)\n- `1408`, `704`, `64` \u2014 all tied to specific model dimensions\n\nThese should be derived from `n_` or the tensor shapes rather than hardcoded.\n\n## 3. `SetProcessWorkingSetSize` Abuse\n```cpp\nSetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));\n```\nThis is called twice in quick succession (before and after `ex_.load(E)`). Passing `-1` forces the OS to trim the working set, which evicts all pages from physical RAM. This is a Windows-specific hack to force memory pressure, but:",
+     "ttft_ms": 373.45,
+     "decode_tps": 73.22,
+     "steps": 256
+    }
+   },
+   "summary": {
+    "tps": 65.6,
+    "wait_ms": 420,
+    "max_wait_ms": 420,
+    "prompt": 24674,
+    "reread": 284,
+    "switch_ms": 0,
+    "decode_tps": 73.2,
+    "yields": 0,
+    "seconds": 3.9
+   }
+  },
+  {
+   "round": 4,
+   "rows": {
+    "A": {
+     "start": 31921.8596035,
+     "end": 31925.7030462,
+     "wait_ms": 398.4283999998297,
+     "tokens": 256,
+     "prompt": 25245,
+     "cached": 24929,
+     "text": "Yes, there are several issues in this code:\n\n## 1. Truncated Code (Compilation Error)\nThe final line is incomplete:\n```cpp\nvoid Gemma::step(const char* n) { d_.barrier(); if (profile) { marks\n```\nThis cuts off mid-expression. It won't compile.\n\n## 2. Unconditional Free of MoE Buffers\nIn the destructor, MoE-specific buffers (`re_`, `rl_`, `id_`, `wt_`, `ye_`, `xe_`, `xes_`, `yd_`, `slist_`, `unit_`, `args_`) are freed unconditionally. But these are only allocated inside `if (moe_)`. If `moe_` is false, these buffers were never allocated, and calling `d_.free(*b)` on them is undefined behavior (or at best, a no-op that depends on `d_.free` handling null/zero-size buffers gracefully).\n\n## 3. Unconditional Free of MoE Layer Buffers\nSimilarly, `l.pre2`, `l.post1`, `l.post2`, `l.rs`, `l.router`, `l.es` are only populated when `",
+     "ttft_ms": 371.45,
+     "decode_tps": 74.02,
+     "steps": 256
+    }
+   },
+   "summary": {
+    "tps": 66.6,
+    "wait_ms": 398,
+    "max_wait_ms": 398,
+    "prompt": 25245,
+    "reread": 316,
+    "switch_ms": 0,
+    "decode_tps": 74.0,
+    "yields": 0,
+    "seconds": 3.84
+   }
+  },
+  {
+   "round": 5,
+   "rows": {
+    "A": {
+     "start": 31925.7037431,
+     "end": 31929.540419,
+     "wait_ms": 389.8609999996552,
+     "tokens": 256,
+     "prompt": 25780,
+     "cached": 25500,
+     "text": "Yes, there are several issues in this code:\n\n## 1. Truncated Code (Compilation Error)\nThe final line is incomplete:\n```cpp\nd_.dispatch(k(\"gm_norm\", 9, 16, flags, 64, T > TMAX && !fixed), {{&h_}, {\n```\nThis cuts off mid-expression. It won't compile.\n\n## 2. `half` Parameter Logic is Suspicious\n```cpp\nhalf ? std::vector<uint32_t>{c0, 0, 0, 0, 0, 0, 0, 0, 0, 1} : std::vector<uint32_t>{c0}\n```\nWhen `half` is true, a 10-element vector is passed with `c0` at index 0 and `1` at index 9. When false, a 1-element vector with just `c0`. The naming \"half\" is misleading \u2014 it doesn't mean \"half precision\" in the traditional sense. It appears to be a flag that expands the bind vector to 10 elements, possibly encoding multiple kernel parameters. The magic numbers `9` and `16`",
+     "ttft_ms": 365.17,
+     "decode_tps": 73.98,
+     "steps": 256
+    }
+   },
+   "summary": {
+    "tps": 66.7,
+    "wait_ms": 390,
+    "max_wait_ms": 390,
+    "prompt": 25780,
+    "reread": 280,
+    "switch_ms": 0,
+    "decode_tps": 74.0,
+    "yields": 0,
+    "seconds": 3.84
+   }
+  }
+ ],
+ "facts": [
+  "experts: 5435 of 10496 in VRAM (6.41 GB), 6.15 GB in system RAM, scratch 0.50 GB",
+  "AMD Radeon RX 7800 XT, loaded in 12.7 s, 11.61 GB on the GPU"
+ ],
+ "total": {
+  "tps": 65.7,
+  "wait_ms": 404,
+  "max_wait_ms": 443
+ }
+}

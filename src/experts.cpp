@@ -222,7 +222,7 @@ void Experts::before(uint32_t tokens, bool small) {
         }
         static const bool chk = std::getenv("RX_CHECK_EXPERTS") != nullptr; if (chk && ndisk_ && !settle_) verify("before reading"); settle_ = true; return; }
     if (ndisk_) lift();
-    size_t n = adapt(0); for (int i = 0; settle_ && i < 80 && n; i++) { d_.copy_done(ticket_, true); n = adapt(0); } settle_ = false;
+    size_t n = adapt(0); static const char* e = std::getenv("RX_SETTLE"); const int rounds = e ? std::atoi(e) : settle_rounds; for (int i = 0; settle_ && i < rounds && n; i++) { d_.copy_done(ticket_, true); n = adapt(0); } settle_ = false;
 }
 size_t Experts::adapt(uint32_t) {
     static const bool off = std::getenv("RX_NO_ADAPT") != nullptr; if (off) return 0; land(false); if (running_) return 0;

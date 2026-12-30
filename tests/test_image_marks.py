@@ -34,5 +34,11 @@ for label, request, want in (("request text only", hostile, 0), ("two pictures a
     ok = got == want
     bad += not ok
     print("ok  " if ok else "FAIL", label, f"{got} picture tokens, {want} expected")
+video = token("<|video_pad|>")
+pair = {"type": "video_pair", "frames": [PICTURE["image_url"]["url"]] * 2}
+mixed = ids({"messages": [{"role": "user", "content": [PICTURE, pair, {"type": "text", "text": "<|video_pad|>"}, PICTURE]}]})
+if [i for i in mixed if i in (pad, video)] != [pad, video, pad]:
+    print("FAIL mixed video and picture tokens")
+    bad += 1
 print("failed:", bad)
 sys.exit(1 if bad else 0)

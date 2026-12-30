@@ -23,11 +23,22 @@ public:
     void prefix(const int32_t* tokens, uint32_t n) override;
     bool has_mtp() const override { return mtp_; }
     const Gguf& file() const override { return *f_; }
+    ExpertCounts expert_counts() const override {
+        ExpertCounts c; ex_.counts(c.uses, c.hits); return c;
+    }
     std::string usage() const override;
     bool supports_state() const override { return true; }
     bool state_storable() const override { return img_.empty(); }
-    bool supports_images() const override { return !fn_; }
+    bool supports_images() const override { return true; }
     void add_image(const ImageSpan& s) override;
+    // Joint decoding (qwen4_batch.cpp). use() chooses the conversation that all other calls work on; eval_batch() advances several
+    // conversations by one token each in one submission. argmax()[i] and row i of logits() belong to seq[i].
+    uint32_t sequences() const { return std::max<uint32_t>(1, uint32_t(seqs_.size())); }
+    void use(uint32_t s);
+    void eval_batch(const uint32_t* seq, const int32_t* tokens, uint32_t n, bool want_logits = false);
+    bool park_gpu(const std::string&) override;
+    bool resume_gpu(const std::string&) override;
+    bool parked_gpu(const std::string&, const std::vector<int32_t>&, size_t) const override;
     size_t state_size() override;
     void write_state(const WriteState&) override;
     void read_state(const ReadState&) override;
@@ -60,7 +71,7 @@ private:
     Bind ctl() const { return {&ctl_, uint64_t(slot_) * 256}; }
     void load_experts(const ModelOpts& o);
     void pack_piece(uint32_t il, int k, const uint8_t* src, uint32_t* dst) const; Tensor emb_own_; std::vector<uint8_t> emb_copy_;
-    void ngram_rows(uint32_t T);
+    void ngram_rows(uint32_t T, uint32_t row = 0);
     void draft_room(uint32_t T);
     void draft_slot(uint32_t slot, uint32_t p);
     uint32_t dbase_ = 0, depoch_ = 0; bool skip_ = false;     // window of the draft block: position of cell 0, count of moves, not fed at the moment
@@ -71,6 +82,11 @@ private:
     const Kernel& k(const std::string& n, uint32_t binds, uint32_t push, uint32_t c0, uint32_t sg, uint32_t T);   // kernel whose matrix output is fixed point (T <= 8) or half floats
     const Tensor& T_(const std::string& n) const; bool has(const std::string& n) const;
     std::string state_id_;
+    // Two slots allow parking the active agent before restoring its peer.
+    struct Parked { std::string name; std::vector<int32_t> tokens; uint32_t base = 0; uint64_t offset, bytes; };
+    std::vector<Parked> parked_;  // sorted by buffer offset
+    Buffer session_pool_{};
+    void transfer_session(uint64_t offset, bool save);
     Device& d_; Ops ops_; std::unique_ptr<Gguf> f_, f2_, f3_;
     std::vector<Layer> L_; Mix head_mix_; Mat head_; const Tensor *emb_ = nullptr, *ple_ = nullptr; Buffer pkey_, pval_, pnk_, pnq_, pnc_, pconv_, pring_;
     uint64_t ple_rows_ = 0; bool cut_ = false;                  // small passes run in pieces: experts on the disk, or RX_PIECES=1 to measure what the pieces alone cost
@@ -89,6 +105,17 @@ private:
     Buffer esc_;                                                       // [layer][expert] vec4: scales of gate and of up times down; empty without blk.N.ffn_exps_scale
     void load_expert_scales(); void feed_draft(int32_t next); void moe_activate(uint32_t il, uint32_t T, uint32_t instances);
     std::map<uint64_t, Device::Recording> rec_;  // recorded passes by token count, buffer parity, logits wanted, context bucket
+    // What belongs to one conversation. The active one lives in the members, the others are parked here (see use()).
+    struct Seq { uint32_t pos = 0, cur = 0, keep = 0, last = 0, fresh = 0, dbase = 0, depoch = 0; bool skip = false, looked = false; std::vector<int32_t> toks; std::vector<Img> img; std::vector<Buffer> own; std::map<uint64_t, Device::Recording> rec; Snap snap[SLOTS]; };
+    std::vector<Seq> seqs_; uint32_t seq_ = 0; Buffer bxq_{}, bco_{}, bab_{};   // inputs, conv outputs and beta/alpha of the delta net layers in a joint pass
+    std::map<std::vector<uint32_t>, Device::Recording> brec_;
+    std::vector<Buffer*> seq_buffers();
+    void swap_state(Seq& s);
+    void alloc_seqs(uint32_t n);
+    void free_seqs();
+    void batch_ngram(const uint32_t* seq, uint32_t n);
+    void batch_gdn(Layer& l, const uint32_t* seq, uint32_t n);
+    void batch_qsa(Layer& l, const uint32_t* seq, uint32_t n, const uint32_t* nb);
     uint32_t blocks(uint32_t T, uint32_t cap) const;            // index blocks to scan, rounded up so that recordings stay valid for a while
     struct Mark { const char* n; uint64_t bytes; uint32_t s; }; std::vector<Mark> marks_;
 };

@@ -22,7 +22,7 @@ class Device;
 // One picture of the conversation: the cells at .. at + gw * gh take these vectors instead of token embeddings.
 struct ImageSpan { uint32_t at = 0, gw = 0, gh = 0; uint64_t hash = 0; std::shared_ptr<const std::vector<float>> data; };
 struct ModelStats { uint64_t weight_bytes = 0, state_bytes = 0, host_bytes = 0; double load_s = 0; };
-struct ModelOpts { std::string path, mtp; uint32_t ctx = 4096; double vram_gb = 0; /* experts in VRAM, 0 = as much as fits */ std::string usage; /* expert use counts */ uint32_t kv_bits = 16; bool kv_in_ram = false; /* Qwen 4: cache precision (16 or 4) and place */ uint32_t pass = 0; /* Qwen 4: tokens per prefill pass, 64 to 1536, 0 = 1024 from 32768 tokens of context, else 512; larger is faster for long prompts and costs 0.56 MB of VRAM per token */ std::string ngram; /* Qwen 4: file with the n-gram table, if it is not part 2 beside the model; also RX_NGRAM */ };
+struct ModelOpts { std::string path, mtp; uint32_t ctx = 4096; double vram_gb = 0; /* experts in VRAM, 0 = as much as fits */ std::string usage; /* expert use counts */ uint32_t kv_bits = 16; bool kv_in_ram = false; /* Qwen 4: cache precision (16 or 4) and place */ uint32_t pass = 0; /* Qwen 4: tokens per prefill pass, 64 to 1536, 0 = 1024 from 32768 tokens of context, else 512; larger is faster for long prompts and costs 0.56 MB of VRAM per token */ std::string ngram; uint64_t session_vram = 0; /* Qwen 4: file with the n-gram table, if it is not part 2 beside the model; also RX_NGRAM */ uint32_t seqs = 1; /* Qwen 4 35B: conversations with their own caches, for joint decoding */ };
 class LM {
 public:
     virtual ~LM() = default;
@@ -52,12 +52,17 @@ public:
     virtual bool state_storable() const { return supports_state(); }   // false while the conversation holds something a state file cannot keep
     virtual bool supports_images() const { return false; }
     virtual void add_image(const ImageSpan&) { throw std::runtime_error("native image input needs a Qwen 4 model"); }   // before the prefill that reaches cell `at`
+    virtual bool park_gpu(const std::string&) { return false; }
+    virtual bool parked_gpu(const std::string&, const std::vector<int32_t>&, size_t) const { return false; }
+    virtual bool resume_gpu(const std::string&) { return false; }
     virtual size_t state_size() { return 0; }
     virtual void write_state(const WriteState&) { throw std::runtime_error("sessions require qwen4exp"); }
     virtual void read_state(const ReadState&) { throw std::runtime_error("sessions require qwen4exp"); }
     virtual void store(const std::string&) { throw std::runtime_error("state files are not supported for this model family yet"); }
     virtual void load(const std::string&) { throw std::runtime_error("state files are not supported for this model family yet"); }
     virtual const std::vector<int32_t>& tokens() const { static const std::vector<int32_t> none; return none; }   // evaluated tokens, if kept
+    struct ExpertCounts { uint64_t uses = 0, hits = 0; };
+    virtual ExpertCounts expert_counts() const { return {}; }
     virtual std::string usage() const { return ""; }            // expert use counts, one line per layer
     // RX_PAUSE="passes,seconds": lets the card cool down while a very long prompt is read, for measurements. The time is reported so that it can be subtracted.
     void rest(bool more) {

@@ -14,13 +14,13 @@ Buffer Vision::vector(const std::string& name) {
     Buffer b = d_.alloc(v.size() * 4, Mem::Device); d_.upload(b, v.data(), v.size() * 4); weight_bytes += b.size; return b;
 }
 // name.weight and name.bias; rows of the file are outputs. second: a matrix that is added (the two frames of the patch embedding).
-Vision::Mat Vision::matrix(const std::string& name, const Tensor* second) {
-    const Tensor& t = f_->get(name + ".weight");
+Vision::Mat Vision::matrix(const std::string& name, const Tensor* second, bool use_second) {
+    const Tensor& t = use_second ? *second : f_->get(name + ".weight");
     uint64_t total = 1; for (auto e : t.ne) total *= e;
     Mat m; m.out = uint32_t(t.ne.back()); m.in = uint32_t(total / m.out);
     if (m.in % 4) throw std::runtime_error(name + ": row length is not a multiple of 4");
     std::vector<float> v = floats(t);
-    if (second) { const std::vector<float> s = floats(*second); if (s.size() != v.size()) throw std::runtime_error(name + ": shapes differ"); for (size_t i = 0; i < v.size(); i++) v[i] += s[i]; }
+    if (second && !use_second) { const std::vector<float> s = floats(*second); if (s.size() != v.size()) throw std::runtime_error(name + ": shapes differ"); for (size_t i = 0; i < v.size(); i++) v[i] += s[i]; }
     const uint32_t tiles = (m.out + 63) / 64, in4 = m.in / 4;
     std::vector<uint16_t> h(size_t(tiles) * in4 * 64 * 4, 0);
     for (uint32_t j = 0; j < m.out; j++) for (uint32_t i = 0; i < m.in; i++)
@@ -43,10 +43,13 @@ Vision::Vision(Device& d, const std::string& path, uint32_t max_tokens) : d_(d),
     three("clip.vision.image_mean", mean_); three("clip.vision.image_std", std_);
     if (f_->find("v.deepstack.0.fc1.weight")) throw std::runtime_error("deepstack projectors are not supported yet");
     embed_ = matrix("v.patch_embd", &f_->get("v.patch_embd.weight.1"));
+    first_ = matrix("v.patch_embd");
+    second_ = matrix("v.patch_embd", &f_->get("v.patch_embd.weight.1"), true);
+    if (second_.in != first_.in || second_.out != first_.out) throw std::runtime_error("invalid temporal patch shape");
     pos_ = floats(f_->get("v.position_embd.weight")); side_ = uint32_t(std::lround(std::sqrt(double(pos_.size() / e_))));
     patch_bias_ = floats(f_->get("v.patch_embd.bias"));
     // The embedding's own bias is added together with the position table, which is written into the output before the product.
-    { const std::vector<float> zero((embed_.out + 63) / 64 * 64, 0.f); d_.upload(embed_.b, zero.data(), zero.size() * 4); }
+    { const std::vector<float> zero((embed_.out + 63) / 64 * 64, 0.f); for (auto m : {&embed_, &first_, &second_}) d_.upload(m->b, zero.data(), zero.size() * 4); }
     for (uint32_t i = 0; i < layers; i++) {
         const std::string p = "v.blk." + std::to_string(i) + ".";
         blocks_.push_back({matrix(p + "attn_qkv"), matrix(p + "attn_out"), matrix(p + "ffn_up"), matrix(p + "ffn_down"),
@@ -63,7 +66,7 @@ Vision::Vision(Device& d, const std::string& path, uint32_t max_tokens) : d_(d),
 }
 Vision::~Vision() {
     const auto mat = [&](Mat& m) { d_.free(m.w); d_.free(m.b); };
-    mat(embed_); mat(mm0_); mat(mm1_);
+    mat(embed_); mat(first_); mat(second_); mat(mm0_); mat(mm1_);
     for (auto& b : blocks_) { mat(b.qkv); mat(b.proj); mat(b.up); mat(b.down); for (Buffer* v : {&b.ln1w, &b.ln1b, &b.ln2w, &b.ln2b}) d_.free(*v); }
     for (Buffer* b : {&post_w_, &post_b_, &in_, &x_, &t_, &a_, &qkv_, &up_, &pb_}) d_.free(*b);
     for (Kernel* k : {&kmm_, &knorm_, &krope_, &kattn_}) d_.free(*k);
@@ -76,25 +79,39 @@ void Vision::norm(const Buffer& x, const Buffer& w, const Buffer& b, const Buffe
     const struct { uint32_t dim; float eps; } p{e_, eps_};
     d_.dispatch(knorm_, {{&x}, {&w}, {&b}, {&y}}, &p, n); d_.barrier();
 }
-ImageEmbedding Vision::encode(const uint8_t* file, size_t bytes) {
+ImageEmbedding Vision::encode(const uint8_t* file, size_t bytes, const std::string& next) {
     const double t0 = now();
     ImageEmbedding out; out.hash = 1469598103934665603ull; for (size_t i = 0; i < bytes; i++) out.hash = (out.hash ^ file[i]) * 1099511628211ull;
+    if (!next.empty()) {
+        out.hash = (out.hash ^ bytes ^ 0x564944454full) * 1099511628211ull;
+        for (unsigned char c : next) out.hash = (out.hash ^ c) * 1099511628211ull;
+    }
     for (const auto& r : recent_) if (r.hash == out.hash) { seconds = 0; return r; }
     const Image raw = decode_image(file, bytes);
     const uint32_t cell = patch_ * merge_; const uint64_t area = uint64_t(cell) * cell;
     const auto size = smart_size(raw.w, raw.h, cell, std::min<uint64_t>(8, max_tokens_) * area, uint64_t(max_tokens_) * area);
     const Image im = resize_bicubic(raw, size.first, size.second);
+    Image later;
+    if (!next.empty()) {
+        const auto frame = decode_image(reinterpret_cast<const uint8_t*>(next.data()), next.size());
+        if (frame.w != raw.w || frame.h != raw.h) throw std::runtime_error("video frame sizes differ");
+        later = resize_bicubic(frame, size.first, size.second);
+    }
     out.gw = im.w / cell; out.gh = im.h / cell;
     const uint32_t pw = out.gw * merge_, ph = out.gh * merge_, n = pw * ph, tokens = out.gw * out.gh;
     if (!n || tokens > max_tokens_) throw std::runtime_error("the image does not fit into " + std::to_string(max_tokens_) + " image tokens");
     // Patches in the order of the merger: groups of 2 x 2, row by row. A patch is [channel][row][column].
     std::vector<float> in(size_t(n) * embed_.in), x(size_t(n) * e_); std::vector<uint32_t> at(size_t(n) * 2);
+    std::vector<float> in2(next.empty() ? 0 : in.size());
     size_t i = 0;
     for (uint32_t ty = 0; ty < out.gh; ty++) for (uint32_t tx = 0; tx < out.gw; tx++) for (uint32_t dy = 0; dy < 2; dy++) for (uint32_t dx = 0; dx < 2; dx++, i++) {
         const uint32_t py = ty * 2 + dy, px = tx * 2 + dx; at[i * 2] = py; at[i * 2 + 1] = px;
-        float* o = in.data() + i * embed_.in;
-        for (uint32_t c = 0; c < 3; c++) for (uint32_t y = 0; y < patch_; y++) for (uint32_t xx = 0; xx < patch_; xx++)
-            *o++ = (float(im.rgb[(size_t(py * patch_ + y) * im.w + px * patch_ + xx) * 3 + c]) / 255.f - mean_[c]) / std_[c];
+        const auto patch = [&](const Image& frame, float* o) {
+            for (uint32_t c = 0; c < 3; c++) for (uint32_t y = 0; y < patch_; y++) for (uint32_t xx = 0; xx < patch_; xx++)
+                *o++ = (float(frame.rgb[(size_t(py * patch_ + y) * frame.w + px * patch_ + xx) * 3 + c]) / 255.f - mean_[c]) / std_[c];
+        };
+        patch(im, in.data() + i * embed_.in);
+        if (!next.empty()) patch(later, in2.data() + i * embed_.in);
         // Position table, resampled bilinearly with aligned corners, plus the bias of the patch embedding.
         const float sy = ph > 1 ? float(py) * float(side_ - 1) / float(ph - 1) : 0.f, sx = pw > 1 ? float(px) * float(side_ - 1) / float(pw - 1) : 0.f;
         const uint32_t y0 = uint32_t(sy), x0 = uint32_t(sx), y1 = std::min(y0 + 1, side_ - 1), x1 = std::min(x0 + 1, side_ - 1);
@@ -105,7 +122,11 @@ ImageEmbedding Vision::encode(const uint8_t* file, size_t bytes) {
         }
     }
     d_.upload(in_, in.data(), in.size() * 4); d_.upload(x_, x.data(), x.size() * 4); d_.upload(pb_, at.data(), at.size() * 4);
-    d_.begin(); mm(embed_, in_, x_, n, false, true); d_.submit();
+    d_.begin(); mm(next.empty() ? embed_ : first_, in_, x_, n, false, true); d_.submit();
+    if (!next.empty()) {
+        d_.upload(in_, in2.data(), in2.size() * 4);
+        d_.begin(); mm(second_, in_, x_, n, false, true); d_.submit();
+    }
     const struct { uint32_t e, head; } rp{e_, e_ / heads_}; const struct { uint32_t n, e4; } ap{n, e_ / 4};
     for (auto& b : blocks_) {                                      // one submission per block: a long image must not trip the driver's watchdog
         d_.begin();

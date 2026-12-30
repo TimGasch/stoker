@@ -19,6 +19,12 @@ int main(int argc, char** argv) {
     double max_mb = argc > 2 ? atof(argv[2]) : 256;
     try {
         Device d("build/shaders");
+        if (what == "budget") {
+            std::printf("{\"default\":%.0f,\"qwen4exp\":%.0f,\"inkling2_loop\":%.0f,\"dense\":%.0f}\n",
+                        d.expert_room(11.8, 0), d.expert_room(11.6, 0), d.expert_room(11.2, 0),
+                        d.expert_room(12.1, 0));
+            return 0;
+        }
         std::printf("device %s | %s | vram budget %.2f GB\n", d.name.c_str(), d.driver.c_str(), d.vram_budget() / 1e9);
         if (what == "info") for (auto& c : d.coop_types()) std::printf("coop M%u N%u K%u A=%s B=%s C=%s R=%s scope=%u sat=%d\n", c.m, c.n, c.k, ty(c.a), ty(c.b), ty(c.c), ty(c.r), c.scope, c.sat);
         Buffer r = d.alloc(4096, Mem::Device);

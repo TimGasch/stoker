@@ -40,6 +40,13 @@ M.LISTS.clear(); M.header(M.Local(put("a.gguf", gguf(Q, W, 6000)))); ok("same wo
 b = bytearray(gguf(Q, W, 6000)); i = b.index(s("w5000")); b[i:i+13] = s("a longer word 5000"); ok("other word list with the same start", M.header(M.Local(put("c.gguf", bytes(b))))[1] == ts)
 for name, x in (("not GGUF", b"PK\3\4"+b"\0"*99), ("cut off", gguf(Q, W, 6000)[:3000]), ("huge string", b"GGUF"+struct.pack("<IQQQ", 3, 1, 1, 1 << 60)), ("huge count", b"GGUF"+struct.pack("<IQQ", 3, 1 << 50, 1)), ("empty", b"")):
     ok("damaged file: "+name, stops(M.header, M.Local(put("d.gguf", x))))
+M.gpu_budgets = lambda: {"dense": 3e9, "default": 4e9, "qwen4exp": 5.8e9}
+ok("small GPU rejects 9B", not M.look(kv, ts, 1)["ok"])
+ok("Qwen4 uses Vulkan budget", M.vram_bytes(dict(arch="qwen4exp", moe=True)) == 5.8e9)
+ok("other MoE uses default", M.vram_bytes(dict(arch="nemochonk", moe=True)) == 4e9)
+M.gpu_budgets = lambda: {"dense": 0}
+ok("exhausted GPU stays at zero", M.vram_bytes(dict(arch="qwen35", moe=False)) == 0)
+M.gpu_budgets = lambda: {}
 x = M.look(kv, ts, 1); ok("9B fits with 16 bit", x["ok"] and x["ctx"] == 32768 and x["kv_bits"] == 16)
 big = M.look(kv, W[:2]+[("blk.0.x.weight", (4096, 4500000), 12)], 1); ok("larger model: 4-bit cache or less context", big["ok"] and big["kv_bits"] == 4)
 ok("too large", not M.look(kv, W+[("blk.1.x.weight", (4096, 9000000), 12)], 1)["ok"])

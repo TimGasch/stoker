@@ -96,6 +96,7 @@ public:
 
     std::vector<CoopType> coop_types() const;
     VkDeviceSize vram_budget() const;       // bytes the driver says this process may still use
+    double expert_room(double reference_gb, double expert_limit_gb) const;
     VkDeviceSize allocated() const { return allocated_; }
     VkDeviceSize host_allocated() const { return host_; }
     std::string name, driver;
@@ -103,6 +104,7 @@ public:
 
 private:
     void check(VkResult r, const char* what);
+    uint32_t device_heap() const;
     uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) const;
     VkInstance inst_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;

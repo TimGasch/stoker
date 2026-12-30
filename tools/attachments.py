@@ -2,6 +2,9 @@
 import base64
 import io
 import json
+import math
+import subprocess
+import tempfile
 from pathlib import Path
 import zipfile
 import xml.etree.ElementTree as ET
@@ -40,10 +43,58 @@ def clipboard_image():
         return png_part(image)
 
 
+VIDEOS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+
+def video_parts(filename):
+    """Build timestamped Qwen4 temporal pairs for the Stoker chat API."""
+    path = Path(filename).expanduser().resolve()
+    if not path.is_file() or path.suffix.lower() not in VIDEOS:
+        raise ValueError("expected a local MP4, MOV, MKV, WebM, AVI or M4V video")
+    source = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+              "mov,matroska,webm,avi", "-i", str(path)]
+    try:
+        raw = subprocess.check_output(["ffprobe", *source, "-select_streams", "V:0",
+            "-show_entries", "stream=duration,width,height:format=duration", "-of", "json"],
+            stderr=subprocess.DEVNULL, timeout=15)
+        info = json.loads(raw)
+        if not info.get("streams"):
+            raise ValueError("video has no picture stream")
+        stream = info["streams"][0]
+        duration = float(stream.get("duration") or info.get("format", {}).get("duration") or 0)
+        if not math.isfinite(duration) or duration <= 0 or stream.get("width", 0)*stream.get("height", 0) > 33554432:
+            raise ValueError("video needs a known duration and at most 32 megapixels per frame")
+        count = min(32, max(2, 2 * math.ceil(duration)))
+        step = duration / count
+        with tempfile.TemporaryDirectory() as temp:
+            vf = f"fps={count}/{duration:.9f}:start_time=0:round=near:eof_action=pass," \
+                 "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+            subprocess.run(["ffmpeg", "-nostdin", *source, "-map", "0:V:0", "-an", "-sn",
+                "-vf", vf, "-frames:v", str(count), "-q:v", "3", str(Path(temp)/"%03d.jpg")],
+                check=True, stderr=subprocess.DEVNULL, timeout=120)
+            frames = [image_part(f.read_bytes(), "jpeg")["image_url"]["url"]
+                      for f in sorted(Path(temp).glob("*.jpg"))]
+    except FileNotFoundError as exc:
+        raise ValueError("video needs ffmpeg and ffprobe on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("video decoding timed out. Try a shorter clip") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("cannot decode video with FFmpeg") from exc
+    if not frames:
+        raise ValueError("no video frames decoded")
+    parts = []
+    for i in range(0, len(frames), 2):
+        at = min(duration, (i + 1) * step)
+        parts.append({"type": "text", "text": f"<{at:.2f} seconds>"})
+        parts.append({"type": "video_pair", "frames": [frames[i], frames[min(i+1, len(frames)-1)]]})
+    return parts
+
+
 def read_file(filename):
     path = Path(filename).expanduser()
     if not path.is_file():
         raise ValueError(f"not a regular file: {path}")
+    if path.suffix.lower() in VIDEOS:
+        return {"type": "video", "parts": video_parts(path)}
     with path.open("rb") as f:
         data = f.read(LIMIT + 1)
     if not data or len(data) > LIMIT:
@@ -100,14 +151,23 @@ def read_file(filename):
 
 
 def check(parts, vision):
-    if any(p["type"] == "image_url" for p in parts) and not vision:
+    if any(p["type"] in ("image_url", "video") for p in parts) and not vision:
         raise ValueError("images require a vision model. Start with --mmproj FILE or --mmproj auto")
-    if sum(len(p.get("text", "")) for p in parts) > 1024 * 1024 or sum(
+    pairs = [item for p in parts if p["type"] == "video" for item in p["parts"] if item["type"] == "video_pair"]
+    if len(pairs) + sum(p["type"] == "image_url" for p in parts) > 32:
+        raise ValueError("too many visual inputs. Attach fewer clips or images")
+    video_bytes = sum(len(url) for pair in pairs for url in pair["frames"])
+    if sum(len(p.get("text", "")) for p in parts) > 1024 * 1024 or video_bytes + sum(
             len(p["image_url"]["url"]) for p in parts if p["type"] == "image_url") > 24 * 1024 * 1024:
         raise ValueError("attachments too large for one message")
 
 
 def content(question, parts):
     text = "\n\n".join([p["text"] for p in parts if p["type"] == "text"] + [question])
-    images = [p for p in parts if p["type"] == "image_url"]
+    images = []
+    for p in parts:
+        if p["type"] == "image_url":
+            images.append(p)
+        elif p["type"] == "video":
+            images.extend(p["parts"])
     return images + [{"type": "text", "text": text}] if images else text

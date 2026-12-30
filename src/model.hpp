@@ -35,11 +35,18 @@ public:
     bool has_mtp() const override { return mtp_; }
     const Gguf& file() const override { return f_; }
     std::string usage() const override { return moe_ ? ex_.usage() : ""; }
+    // Pictures: dense models whose file says how positions split into time, row and column (M-RoPE).
+    bool supports_images() const override { return !moe_ && h_end_; }
+    void add_image(const ImageSpan& span) override;
 private:
     struct Mat { Buffer b; uint32_t rows = 0, cols = 0, type = 0; };
     struct Layer { bool attn = false; Mat sg, su, sd; Buffer router; uint32_t gu_type = 0, dn_type = 0; uint64_t gu_bytes = 0;   /* experts: shared expert, router (last row: gate of the shared one) */ Mat qkv, z, al, be, out, q, k, v, up, gate, down; Buffer n1, n2, nq, nk, ng, conv, dt, sa, st_c, st_s, kc, vc, xq[2], co[2], a2[2], b2[2]; };
     static constexpr uint32_t TARGET = 16, PRE = 64;          // areas in ids_: input tokens and drafts, results of the target model, prompt tokens
     Buffer signs_;
+    struct Img { uint32_t at, n, gw, p0, delta0, delta1; std::shared_ptr<const std::vector<float>> data; };
+    std::vector<Img> img_; uint32_t h_end_ = 0, w_end_ = 0; std::vector<float> esign_;   // esign_: Prism signs of an embedding row
+    void rope_words(uint32_t end);                                 // control words of shaders/rope.glsl for a pass that ends before cell `end`
+    void put_input(uint32_t slot, uint32_t at, int32_t token);     // the token of cell `at`, or that cell's row of a picture
     std::map<uint32_t, uint32_t> sign_offsets_;
     void prism(uint32_t cols, uint32_t tokens, const Buffer* embedding = nullptr);
     Mat mat(const std::string& n);
@@ -57,7 +64,7 @@ private:
     void mtp(uint32_t src, uint32_t T, const Buffer& hs, uint32_t hrow, int32_t off, uint32_t dst);   // dst = ~0u: only fill its cache
     void best(const Buffer& l, uint32_t n, uint32_t rows, uint32_t dst);
     void put_token(uint32_t slot, int32_t t);
-    struct Snap { Buffer b; uint32_t pos = 0; }; Snap snap_[SLOTS];
+    struct Snap { Buffer b; uint32_t pos = 0; std::vector<Img> img; }; Snap snap_[SLOTS];
     void run(uint32_t a);
     void prefill_impl(const int32_t*, uint32_t, bool scores);
     void eval_impl(const int32_t*, uint32_t, bool want, bool scores);

@@ -36,7 +36,7 @@ Gemma::Gemma(Device& d, const ModelOpts& o) : d_(d), ops_(d), f_(o.path), ex_(d)
     if (moe_) {
         const uint64_t I = T * 8; const struct { Buffer* b; uint64_t n; } C[] = {{&re_, T * n_ * 4}, {&rl_, T * 512}, {&id_, I * 4}, {&wt_, I * 4}, {&ye_, I * 1408 * 4}, {&xe_, I * 768 * 2}, {&xes_, TMAX * 8 * 768 / 4}, {&yd_, I * n_ * 4}, {&slist_, I * 4}, {&unit_, (I / 16 + 129) * 16}, {&args_, 256}}; for (auto& b : C) *b.b = dev(b.n);
         Experts::Spec E; E.per = 128; E.used = 8; for (auto& l : L_) E.size.push_back((l.gub + tile_format(l.dn)->bytes * 64 * 3 * 44 + 255) / 256 * 256); if (!o.usage.empty()) { std::ifstream u(o.usage); double x; while (u >> x) E.use.push_back(x); }
-        const double total = std::getenv("RX_VRAM_TOTAL") ? std::min(12.2, atof(std::getenv("RX_VRAM_TOTAL"))) * 1e9 : 11.8e9; E.room = std::min(double(d_.vram_budget()) - 1.6e9, total - double(d_.allocated())); if (o.vram_gb > 0) E.room = std::min(E.room, o.vram_gb * 1e9);
+        E.room = d_.expert_room(11.8, o.vram_gb);
         E.pack = [&](uint32_t il, uint32_t e, uint32_t* dst) {
             const Layer& l = L_[il]; const std::string p = "blk." + std::to_string(il) + ".ffn_"; const Tensor &g = f_.get(p + "gate_up_exps.weight"), &q = f_.get(p + "down_exps.weight"); const uint64_t tg = tile_format(l.gu)->bytes * 64 * 11 / 4, td = tile_format(l.dn)->bytes * 64 * 3 / 4;
             for (uint32_t t = 0; t < 22; t++) tile_pack_wide(l.gu, g.data + uint64_t(e) * 1408 * row_bytes(l.gu, n_), t * 64, 64, n_, dst + tg * t); for (uint32_t t = 0; t < 44; t++) tile_pack_wide(l.dn, q.data + uint64_t(e) * n_ * row_bytes(l.dn, 704), t * 64, 64, 704, dst + l.gub / 4 + td * t);

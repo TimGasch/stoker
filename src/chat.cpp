@@ -18,16 +18,30 @@ std::string data_url(const std::string& url) {
     if (out.empty()) throw std::runtime_error("image_url is empty");
     return out;
 }
-std::string content(const Json* c, std::vector<std::string>& images) {
+std::string content(const Json* c, ChatRequest& request) {
+    auto& images = request.images;
     const auto plain = [](std::string s) { s.erase(std::remove(s.begin(), s.end(), '\3'), s.end()); return s; };
     if (!c || c->kind == Json::Null) return ""; if (c->kind == Json::Str) return plain(c->s); if (c->kind != Json::Arr) throw std::runtime_error("content must be a string or a list of parts");
     std::string t; for (auto& p : c->a) {
         if (p.kind == Json::Str) { t += plain(p.s); continue; }
         if (p.str("type") == "text") { t += plain(p.str("text")); continue; }
-        if (p.str("type") != "image_url") throw std::runtime_error("only text and image_url content is supported");
+        if (p.str("type") == "video_pair") {
+            if (images.size() >= 32) throw std::runtime_error("at most 32 visual inputs per conversation");
+            const auto* frames = p.get("frames");
+            if (!frames || frames->kind != Json::Arr || frames->a.size() != 2)
+                throw std::runtime_error("video_pair needs two base64 image URLs");
+            images.push_back(data_url(frames->a[0].s));
+            request.next_frames.resize(images.size());
+            request.next_frames.back() = data_url(frames->a[1].s);
+            t += '\3';
+            continue;
+        }
+        if (p.str("type") != "image_url") throw std::runtime_error("expected text, image_url or video_pair");
         const Json* u = p.get("image_url"); if (!u) throw std::runtime_error("image_url is missing");
         images.push_back(data_url(u->kind == Json::Str ? u->s : u->str("url"))); t += '\3';
-        if (images.size() > 8) throw std::runtime_error("at most 8 images in a conversation");
+        const auto pairs = std::count_if(request.next_frames.begin(), request.next_frames.end(), [](const auto& frame) { return !frame.empty(); });
+        if (images.size() - size_t(pairs) > 8) throw std::runtime_error("at most 8 images in a conversation");
+        if (images.size() > 32) throw std::runtime_error("at most 32 visual inputs per conversation");
     }
     return t;
 }
@@ -55,7 +69,7 @@ ChatRequest chat_request(const Json& j, bool think) {
     if (!think || !r.forced.empty()) r.effort = "off";            // a forced call starts at once
     for (auto& e : m->a) {
         ChatMessage x; x.role = e.str("role"); if (x.role == "developer") x.role = "system"; if (x.role != "system" && x.role != "user" && x.role != "assistant" && x.role != "tool") throw std::runtime_error("role '" + x.role + "' is not supported");
-        x.text = content(e.get("content"), r.images); if (auto c = e.get("content"); c && c->kind == Json::Arr) for (auto& q : c->a) x.parts.push_back(q.kind == Json::Str ? q.s : q.str("text")); x.call_id = e.str("tool_call_id"); for (const char* k : {"reasoning", "reasoning_content"}) if (auto q = e.get(k); q && q->kind == Json::Str) { x.reasoning = q->s; x.has_reasoning = true; }
+        x.text = content(e.get("content"), r); if (auto c = e.get("content"); c && c->kind == Json::Arr) for (auto& q : c->a) x.parts.push_back(q.kind == Json::Str ? q.s : q.str("text")); x.call_id = e.str("tool_call_id"); for (const char* k : {"reasoning", "reasoning_content"}) if (auto q = e.get(k); q && q->kind == Json::Str) { x.reasoning = q->s; x.has_reasoning = true; }
         if (auto c = e.get("tool_calls")) for (auto& t : c->a) {
             const Json& f = function_of(t); ToolCall k; k.id = t.str("id"); k.name = f.str("name"); k.args.kind = Json::Obj;
             if (auto a = f.get("arguments")) { if (a->kind == Json::Obj) k.args = *a; else if (a->kind == Json::Str && !trim(a->s).empty()) { k.raw = a->s; k.args = Json::parse(a->s); if (k.args.kind != Json::Obj) throw std::runtime_error("tool call arguments must be a JSON object"); } }
@@ -104,8 +118,8 @@ static ChatPrompt render35(const ChatRequest& r, bool v38) {        // v38 (Qwen
     for (size_t i = 0; i < r.messages.size(); i++) {
         const auto& m = r.messages[i]; std::string t = trim(m.text);
         if (m.role == "system") { if (i >= std::max<size_t>(nsys, 1)) throw std::runtime_error("the system message must come first for this model"); continue; }
-        if (m.role == "user") { s += "<|im_start|>user\n" + foreign(t) + "<|im_end|>\n"; continue; }
-        if (m.role == "tool") { if (i && r.messages[i - 1].role != "tool") s += "<|im_start|>user"; s += "\n<tool_response>\n" + foreign(t) + "\n</tool_response>"; if (i + 1 == r.messages.size() || r.messages[i + 1].role != "tool") s += "<|im_end|>\n"; continue; }
+        if (m.role == "user") { s += "<|im_start|>user\n" + shown(t) + "<|im_end|>\n"; continue; }
+        if (m.role == "tool") { if (i && r.messages[i - 1].role != "tool") s += "<|im_start|>user"; s += "\n<tool_response>\n" + shown(t) + "\n</tool_response>"; if (i + 1 == r.messages.size() || r.messages[i + 1].role != "tool") s += "<|im_end|>\n"; continue; }
         std::string why = trim(m.reasoning); if (!m.has_reasoning) if (const size_t e = t.rfind("</think>"); e != std::string::npos) { std::string h = t.substr(0, t.find("</think>")); if (const size_t b = h.rfind("<think>"); b != std::string::npos) h = h.substr(b + 7); why = trim(h); t = t.substr(e + 8); t.erase(0, std::min(t.find_first_not_of('\n'), t.size())); }
         s += "<|im_start|>assistant\n"; if (i > query || v38) s += "<think>\n" + foreign(why) + "\n</think>\n\n"; s += foreign(t); if (!m.calls.empty()) s += (trim(t).empty() ? "" : "\n\n") + calls_text(m.calls, "\n"); s += "<|im_end|>\n";
     }
@@ -213,10 +227,15 @@ static ChatPrompt render_inkling(const ChatRequest& r) {
 Family chat_family(const std::string& a, const std::string& tpl) { if (a.rfind("inkling2", 0) == 0) return Family::Inkling; if (a == "gemma4") return Family::Gemma; const bool own4 = a.rfind("qwen4", 0) == 0 && tpl.find("ONLY reply in the following format") == std::string::npos;   // Qwen3.8 Flash Next has the architecture of Qwen 4 and the chat format of Qwen 3.8
     if (!own4 && (a.rfind("qwen35", 0) == 0 || a.rfind("qwen4", 0) == 0) && tpl.find("Reasoning effort is set to") != std::string::npos) return Family::Qwen38; return a == "nemochonk" ? Family::Mistral : a.rfind("qwen4", 0) == 0 ? Family::Qwen4 : Family::Qwen35; }
 ChatPrompt render(const ChatRequest& r, Family f) {
+    size_t visual = 0;
     ChatPrompt p = f == Family::Inkling ? render_inkling(r) : f == Family::Gemma ? render_gemma(r) : f == Family::Mistral ? render_mistral(r) : f == Family::Qwen4 ? render4(r) : render35(r, f == Family::Qwen38); std::string t; for (char c : p.text) {
         if (c == 1) p.foreign.push_back({t.size(), t.size()});
         else if (c == 2) p.foreign.back().second = t.size();
-        else if (c == 3) t += "<|vision_start|><|image_pad|><|vision_end|>";   // a picture: control tokens of its own
+        else if (c == 3) {
+            const bool pair = visual < r.next_frames.size() && !r.next_frames[visual].empty();
+            t += pair ? "<|vision_start|><|video_pad|><|vision_end|>" : "<|vision_start|><|image_pad|><|vision_end|>";
+            ++visual;
+        }
         else t += c;
     } p.text = std::move(t);
     if (!r.forced.empty() && f != Family::Mistral && f != Family::Gemma && f != Family::Inkling) p.tail += "<tool_call>\n" + (r.forced == "*" ? "" : "<function=" + r.forced + ">\n"); return p; }
