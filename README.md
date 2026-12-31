@@ -45,7 +45,7 @@ Below 16 GiB, the total target scales with heap size. Above 16 GiB, the desktop 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4 total target (decimal GB) | 5.8 | 8.7 | 11.6 | 15.9 | 20.2 | 28.8 | 46.0 |
 
-These are calculated targets before the live budget limit. Only the RX 7800 XT has been tested locally. Model size, context and available system RAM still limit what fits. Integrated GPUs with shared memory are outside this calculation's intended scope.
+These are calculated targets before the live budget limit. Local testing covers the RX 7800 XT. See the [RX 7900 XTX community report](#community-report-on-the-rx-7900-xtx) for measured memory use on a 24 GB card. Model size, context and available system RAM still limit what fits. Integrated GPUs with shared memory are outside this calculation's intended scope.
 
 Leave `RX_VRAM_TOTAL` unset for automatic sizing. A positive value requests a total target in decimal GB subject to the card's safety limit. `--expert-vram` can further limit the expert budget in GB.
 
@@ -217,6 +217,22 @@ The table reports harmonic means for one user with greedy decoding and 256 gener
 See the [changelog](CHANGELOG.md) for what changed since v0.1.
 
 Read the [full results and methodology](docs/RESULTS.md), [hardware notes](docs/HARDWARE.md) and [experiment journal](docs/JOURNAL.md). The [benchmark scripts](bench/) include lab workflows that depend on local datasets, reference checkouts and a private job coordinator.
+
+### Community report on the RX 7900 XTX
+
+[@i-nlald-dev](https://github.com/i-nlald-dev) reported roughly twice the generation speed with v0.3 alpha (`461ab8b`) while running Stoker as an OpenClaw backend. With automatic VRAM budgeting, Stoker kept 8,156 of 10,496 experts on the GPU, up from 2,771 in v0.2.
+
+| Metric | v0.2 | v0.3 |
+| :--- | ---: | ---: |
+| Generation at 100k–120k tokens of context | 66–80 tokens/s | **141–147 tokens/s** |
+| End-to-end prefill time for ~110k tokens | ~104 s | **~56 s** |
+| Total GPU memory used | 11.49 GB | 20.24 GB |
+| Expert weights in system RAM | 13.16 GB | 3.99 GB |
+| Model load time | 9.8–16.7 s | 8.6 s |
+
+Both versions ran Qwen4-35B-A3B (UD-IQ4_XS) with the same flags on Windows 10 Pro, an RX 7900 XTX (24 GB) and 64 GB of RAM. The user configured a 262,144-token context window, one draft and a 4-bit KV cache. Image input and KV cache reuse also worked.
+
+The [full report in issue #1](https://github.com/TimGasch/stoker/issues/1) includes the launch flags and calibration details. These figures come from server logs for live agent requests on one machine with one expert calibration file. The workload varied between requests, so the results are separate from the fixed-prompt benchmarks above.
 
 ## Roadmap
 
